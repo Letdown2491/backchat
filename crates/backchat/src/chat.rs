@@ -7,7 +7,7 @@
 //! no hidden panes; people, presence, and unread are always visible.
 
 use crate::input::{Submit, TextInput};
-use crate::store::{ChatLine, ChatStore, PersonRow};
+use crate::store::{ChatLine, ChatStore, PersonRow, MAX_DM_BYTES};
 use backchat_ble::engine::MeshEvent;
 use backchat_nostr::relay::RelayEvent;
 use std::rc::Rc;
@@ -30,6 +30,7 @@ const DIM: u32 = 0x77828f;
 const MESH: u32 = 0x63d69c; // mesh space / BLE
 const RELAY: u32 = 0x6ea8fe; // channel / relays
 const PRIVATE: u32 = 0xb8a1f5; // DMs
+const OVER_LIMIT: u32 = 0xf87171; // a DM past the mesh byte limit
 
 /// Commands the slash menu completes while typing.
 const COMMANDS: [&str; 10] = [
@@ -984,7 +985,7 @@ impl Render for ChatView {
                         div()
                             .flex()
                             .flex_row()
-                            .items_center()
+                            .items_end()
                             .gap_2()
                             .px_3()
                             .py_3()
@@ -1000,9 +1001,28 @@ impl Render for ChatView {
                                     .border_color(rgb(0x1d232c))
                                     .child(self.input.clone()),
                             )
+                            // A mesh DM carries at most MAX_DM_BYTES: count
+                            // down once it gets close, so the limit shows
+                            // before Enter instead of after.
+                            .when(
+                                matches!(space, Space::Person(..))
+                                    && !input_text.starts_with('/')
+                                    && input_text.len() > MAX_DM_BYTES - 55,
+                                |row| {
+                                    let over = input_text.len() > MAX_DM_BYTES;
+                                    row.child(
+                                        div()
+                                            .mb(px(12.))
+                                            .text_size(px(12.))
+                                            .text_color(rgb(if over { OVER_LIMIT } else { DIM }))
+                                            .child(format!("{}/{MAX_DM_BYTES}", input_text.len())),
+                                    )
+                                },
+                            )
                             .child(
                                 div()
                                     .id("send")
+                                    .mb(px(4.))
                                     .px_3()
                                     .py_1p5()
                                     .rounded(px(8.))
