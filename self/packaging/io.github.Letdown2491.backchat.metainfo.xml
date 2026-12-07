@@ -38,6 +38,11 @@
   </content_rating>
 
   <releases>
+    <release version="0.3.0" date="2026-12-07">
+      <description>
+        <p>Catches up with bitchat 2.2 on the wire. Long messages now work with phones: compressed packets use the same raw DEFLATE format as iOS and Android, and signed packets keep their exact bytes when verified and relayed. Duplicate packets are no longer re-flooded across the mesh, private message lengths are hidden by padding, and signatures from every current bitchat version verify.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-10-22">
       <description>
         <p>Desktop notifications for mentions and DMs, fingerprint

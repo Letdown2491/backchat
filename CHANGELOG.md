@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v0.3.0 (unreleased)
+
+Catches backchat up with bitchat 2.2.0 on the wire, fixing several long-standing interop bugs along the way.
+
+- **Compressed packets now work with phones.** bitchat compresses with raw DEFLATE, but backchat compressed with a zlib header and could only decode zlib-wrapped streams. We could never read a compressed packet from a phone, and iPhones could not read ours. backchat now sends raw DEFLATE, decodes either form, and decides when to compress with upstream's rule (100-byte threshold plus an entropy check) instead of a flat 256 bytes.
+- **Signatures survive verification and relay.** A received packet keeps its payload bytes exactly as they arrived, so checking its signature or relaying it never recompresses with a different encoder. Before, any signed packet a phone had compressed could fail to verify here, and our relayed copy could fail to verify on the next phone.
+- **Signatures from every current client verify.** backchat accepts both the classic signing form and the one iOS 2.0.0 and 2.1.0 used, as upstream does.
+- **Duplicates are no longer flooded.** The mesh relay checked for duplicates only after relaying, so every extra copy of a packet arriving from another neighbour went out again. It now drops duplicates before relaying, and no longer relays packet types it does not know, matching bitchat 2.2.
+- **Private message lengths are hidden on the air.** Noise handshakes and encrypted DMs are padded to 256-byte buckets like the phones pad theirs, so a listener can no longer read a DM's length from its frame. Long DMs that pad past one Bluetooth write now go out as directed fragments, and gossip-sync replies fragment long stored messages instead of failing to write them.
+- **Tighter limits on decompression.** File and encrypted frames may expand at most 32x when decompressed, closing a small-packet decompression bomb.
+- **Upstream's shared wire vectors are now our conformance suite.** `fixtures/wire-format-test-vectors.json` is the same file iOS and Android test against; every frame, padding rule, TLV and fragment layout in it is replayed in the test suite.
+
 ## v0.2.0 (2026-10-22)
 
 - **The app pings you when it is not looking.** Mentions and private

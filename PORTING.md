@@ -1,8 +1,9 @@
 # PORTING.md - tracking upstream bitchat
 
 Upstream: https://github.com/permissionlesstech/bitchat (Swift/SwiftUI, iOS/macOS)
-Snapshot this document was written against: `5e9287f`, 2026-09-24
-Whitepaper: `WHITEPAPER.md` v2.0 (2026-07-06)
+Snapshot this document was written against: `545ab86e4` (tag `v2.2.0`), 2026-12-06
+Whitepaper: `WHITEPAPER.md` v2.2.0 (December 2026)
+Android reference: permissionlesstech/bitchat-android `v2.2.0`
 
 backchat is a Rust/GPUI reimplementation targeting Linux, not a code fork.
 Upstream commits are never merged; the upstream remote exists only for
@@ -42,14 +43,14 @@ Upstream path → what it defines → where it lands in backchat → fixtures.
 
 | Upstream file | Defines | backchat module | Fixtures |
 |---|---|---|---|
-| `BinaryProtocol.swift` | packet header v1 (14 B) / v2 (16 B), flag bits, big-endian fields, zlib compression bit + original-size preamble, v2 source route encoding | `core::packet` | `BinaryProtocolTests`, `BinaryProtocolPaddingTests`, `PacketPayloadLimitsTests` |
-| `BitchatPacket.swift` | packet struct; signing representation (TTL=0, no signature, no RSR flag) | `core::packet` | - |
+| `BinaryProtocol.swift` | packet header v1 (14 B) / v2 (16 B), flag bits, big-endian fields, raw-DEFLATE compression bit + original-size preamble, v2 source route encoding; re-encoding a decoded packet reuses its received payload bytes (`WirePayloadEncoding`, 2.1.1+) | `core::packet` | `wire-format-test-vectors.json`, `BinaryProtocolWirePayloadTests` |
+| `BitchatPacket.swift` | packet struct; signing representation (TTL=0, no signature, no RSR flag, padded to the pre-2.0 signing buckets); verification also accepts the wire-padded preimage iOS 2.0.0/2.1.0 signed | `core::packet` | `SigningPreimageTests` (ported into `core/tests/wire_vectors.rs`) |
 | `MessageType.swift` | message type table (0x01–0x2C, incl. gaps: 0x05 recycled history) | `core::message_type` | - |
-| `MessagePadding.swift` | noise frames only, PKCS#7-style, buckets 256/512/1024/2048, unpadded if >255 pad bytes | `core::padding` | `BinaryProtocolPaddingTests` |
-| `CompressionUtil.swift` | zlib "should compress > 256 bytes" policy | `core::compression` | - |
+| `MessagePadding.swift` | PKCS#7-style; **wire** buckets 256-byte stride to 2048 (2.0+), **signing** buckets 256/512/1024/2048 with +16 allowance (unchanged, Android still pads the wire with these too) | `core::padding` | `wire-format-test-vectors.json` |
+| `CompressionUtil.swift` | raw DEFLATE (Apple `COMPRESSION_ZLIB` has no zlib header; Android `Deflater(nowrap)`), compress at >= 100 B unless high entropy (>= 512 B: < 231 distinct bytes; smaller: sampled formula) | `core::compression` | `CompressionDecisionTests` |
 | `PeerID.swift` | prefixed hex peer IDs (`mesh:`, `noise:`, `nostr:`, `nostr_`, `group_`, `bridge:`), 8-byte mesh IDs = first 8 bytes of SHA-256 fingerprint of Noise static key | `core::peer_id` | `PeerIDTests` |
-| `PeerCapabilities.swift` | capability bit flags, canonical minimal encoding | `core::capabilities` | `PeerCapabilitiesTests` |
-| `PacketPayloadLimits.swift` | per-type payload ceilings, max deflate ratio | `core::limits` | `PacketPayloadLimitsTests` |
+| `PeerCapabilities.swift` | capability bit flags (bit 11 UWB, bit 12 LoRa since 2.2), canonical minimal encoding | `core::capabilities` | `wire-format-test-vectors.json` |
+| `PacketPayloadLimits.swift` | per-type payload ceilings, max deflate ratio (32x for `fileTransfer`/`noiseEncrypted`, 1032x otherwise); unknown types decode but are not relayed | `core::limits`, `ble::engine` | `PacketPayloadLimitsTests` |
 | `CourierEnvelope.swift` | sealed store-and-forward envelope, HMAC day tag, copy budget | `core::courier` (M3) | `CourierEnvelopeTests`, `CourierVectorTests` |
 | `AnnounceV2Packet.swift` | identity-free presence (epoch + recognition tags), type 0x2C | `core::announce_v2` (later) | `AnnounceV2PacketTests` |
 | `MeshPingPayload.swift`, `PrekeyBundle.swift`, `FileTransferLimits.swift` | misc wire types | `core::` (later) | respective tests |
@@ -58,7 +59,7 @@ Upstream path → what it defines → where it lands in backchat → fixtures.
 
 | Upstream file | Defines | backchat module | Fixtures |
 |---|---|---|---|
-| `BitchatProtocol.swift` | `NoisePayloadType` table (first decrypted payload byte): 0x01 pm, 0x02 read receipt, 0x03 delivered, 0x06/0x07 group, 0x08 voice, 0x10/0x11 verify, 0x12 vouch, 0x20 privateFile (0x09 legacy alias: decode-only, never emit), 0x21 authenticatedPeerState | `core::noise_payload` | - |
+| `BitchatProtocol.swift` | `NoisePayloadType` table (first decrypted payload byte): 0x01 pm, 0x02 read receipt, 0x03 delivered, 0x06/0x07 group, 0x08 voice, 0x10/0x11 verify, 0x12 vouch, 0x20 privateFile (0x09 legacy alias: decode-only, never emit), 0x21 authenticatedPeerState; 2.2 adds 0x22 nostrRouteExchange (mesh to Nostr DM handoff, roadmap), 0x23 uwbHandshake, 0x24/0x25 wifiBulkOffer/Accept (never on Linux) | `core::noise_payload` | `wire-format-test-vectors.json` |
 | `Packets.swift` | Announcement TLVs (0x01 nickname, 0x02 noise key, 0x03 signing key, 0x04 ≤10 neighbors, 0x05 capabilities, 0x06 bridge geohash; unknown TLVs skipped), `AuthenticatedPeerStatePacket` v1 (strict: rejects non-canonical), `PrivateMessagePacket` TLVs (0x00 id, 0x01 content) | `core::tlv` | `PacketsTests` |
 | `BitchatFilePacket.swift`, `NostrCarrierPacket.swift`, `BoardPackets.swift`, `VouchAttestation.swift`, `VoiceBurstPacket.swift` | later-milestone wire types | M4+ | matching tests in `bitchatTests/Protocols/` |
 | `Geohash.swift`, `LocationChannel.swift`, `MeshMessageIdentity.swift` | geohash channel naming/presence | `nostr::geohash` | `LocationChannelsTests` |
@@ -142,6 +143,8 @@ advertisement while our Connect is still pending, and
 Device.Disconnect tears down the whole ACL, killing a connection that
 already exists.
 
+Outbound frames, originated or relayed, go through `ble::engine::outbound`, the port of upstream's outbound transport: `noiseEncrypted` and `noiseHandshake` are padded to the wire buckets (`padsBLEFrame`), and anything over one write is fragmented, directed fragments keeping the recipient. Deviation: phones write frames up to 512 bytes whole (iOS and Android fragment only above 512; Android requests MTU 517), while we cap writes at 509 (`BLE_MAX_WRITE`, MTU 512 minus the ATT header). So we fragment 510 to 512 byte frames the phones would send whole, and directed fragments carry an 8-byte smaller chunk (461) to stay within 509. Harmless on the wire; raise the cap to 512 once the MTU BlueZ negotiates with phones is confirmed on a device.
+
 Upstream's adaptive relay probability (PacketRelayManager, kicks in
 above 10 peers: 0.85 @ ≤30 … 0.4 @ >100) is also not ported - always
 relay below that scale.
@@ -179,6 +182,8 @@ advertise the TESTNET service UUID - pick the network with
 - Everything under `bitchatShareExtension/`, `Configs/`, `scripts/`
 
 ## Fixture inventory (port first, in this order)
+
+0. `docs/wire-format-test-vectors.json` - upstream's shared cross-platform golden vectors (frames, padding, foreign DEFLATE relay, peer IDs, capabilities, TLVs, Noise payload types, fragments). Copied verbatim to `fixtures/wire-format-test-vectors.json` and replayed by `core/tests/wire_vectors.rs` and `ble/tests/wire_vectors.rs`. When it changes upstream, copying it over is most of the port.
 
 1. `bitchatTests/Noise/NoiseTestVectors.json` - already in snow/cacophony
    JSON format; `snow`'s test harness consumes these nearly as-is.
