@@ -54,6 +54,9 @@ struct Peer {
 
 /// Conversation lines kept per peer; older lines are trimmed.
 const MAX_DM_HISTORY: usize = 500;
+/// Mesh DM text limit: the private-message TLV stores its length in one byte.
+pub const MAX_DM_BYTES: usize = 255;
+const DM_TOO_LONG: &str = "message too long for a mesh DM (255 byte limit)";
 
 /// Cap on the channel presence table (every pubkey ever seen this
 /// session). Past the cap the stalest entries are evicted; `people`
@@ -559,7 +562,13 @@ impl ChatStore {
     /// Direct message a mesh peer by nickname.
     pub fn send_mesh_dm(&mut self, nick: &str, content: &str) {
         match self.resolve_peer(nick) {
-            Some((peer_id, _)) => self.send_dm_to(peer_id, content),
+            Some((peer_id, _)) => {
+                // `/msg` runs from the mesh tab: say it there too, since the
+                // refusal itself lands in the DM conversation.
+                if !self.send_dm_to(peer_id, content) {
+                    self.log_mesh(DM_TOO_LONG);
+                }
+            }
             None => self.system_line(format!("no mesh peer named {nick}. /peers lists who is here")),
         }
     }
@@ -638,20 +647,32 @@ impl ChatStore {
 
     /// Nickname change propagates to the mesh (re-announce).
     /// Send a DM to a resolved peer and echo it into the conversation.
-    pub fn send_dm_to(&mut self, peer_id: [u8; 8], content: &str) {
+    /// Send a DM. Returns false only when the text was refused for length,
+    /// so the composer can keep it for editing; every other outcome (sent,
+    /// peer out of range, mesh down) has consumed the message.
+    pub fn send_dm_to(&mut self, peer_id: [u8; 8], content: &str) -> bool {
         if content.trim().is_empty() {
-            return;
+            return true;
         }
         // The mesh private-message TLV carries the content in a u8 length
         // field: refuse longer text honestly instead of failing the encode
-        // downstream.
-        if content.as_bytes().len() > 255 {
-            self.log_mesh("message too long for a mesh DM (255 byte limit)");
-            return;
+        // downstream, in the conversation the user is looking at.
+        if content.len() > MAX_DM_BYTES {
+            self.push_dm(peer_id, DmLine {
+                sender: String::new(),
+                content: format!(
+                    "{DM_TOO_LONG}: this one is {} bytes; shorten it and press enter again",
+                    content.len()
+                ),
+                ours: false,
+                timestamp: now_secs(),
+                notice: true,
+            });
+            return false;
         }
         let Some(mesh_tx) = &self.mesh_tx else {
             self.log_mesh("mesh is not running (bluetooth unavailable?)");
-            return;
+            return true;
         };
         let in_range = self
             .mesh_peers
@@ -671,7 +692,7 @@ impl ChatStore {
                 timestamp: now_secs(),
                 notice: true,
             });
-            return;
+            return true;
         }
         let _ = mesh_tx.try_send(MeshCommand::SendPrivate {
             peer: peer_id,
@@ -685,6 +706,7 @@ impl ChatStore {
             timestamp: now_secs(),
             notice: false,
         });
+        true
     }
 
     /// Count of mesh peers seen in the last 10 minutes.
@@ -1201,16 +1223,21 @@ mod tests {
             is_new: true,
         });
 
-        store.send_dm_to(peer, &"x".repeat(256));
+        assert!(!store.send_dm_to(peer, &"x".repeat(256)), "refused: the composer keeps the text");
         assert!(mesh_rx.try_recv().is_err(), "over-limit DM must not reach the radio");
+        // The refusal shows in the conversation being typed into.
+        assert!(store.dms[&peer].last().is_some_and(|l| l.notice && l.content.contains("too long")));
+
+        // Boundary: exactly 255 bytes is fine.
+        assert!(store.send_dm_to(peer, &"y".repeat(255)));
+        assert!(mesh_rx.try_recv().is_ok(), "255-byte DM must go out");
+
+        // `/msg` from the mesh tab also says so in the mesh log.
+        store.send_mesh_dm("phone", &"z".repeat(300));
         assert!(store.mesh.iter().any(|l| matches!(
             l,
             ChatLine::System { text } if text.contains("too long")
         )));
-
-        // Boundary: exactly 255 bytes is fine.
-        store.send_dm_to(peer, &"y".repeat(255));
-        assert!(mesh_rx.try_recv().is_ok(), "255-byte DM must go out");
     }
 
     #[test]

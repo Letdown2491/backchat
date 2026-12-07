@@ -35,6 +35,23 @@ const MAX_BLOCKED_ADDRESSES: usize = 128;
 /// times out at the D-Bus layer; a stale RPA (phones rotate every ~15 min)
 /// would otherwise wedge the serialized connect slot indefinitely.
 const CONNECT_TIMEOUT_SECS: u64 = 20;
+/// Stop chasing new addresses for this long after a single connect attempt
+/// fails while we already hold a live link. Phones rotate their advertising
+/// address every minute or two and the advertisement carries no identity,
+/// so a fresh address is usually a peer we are already linked to: the
+/// controller refuses the second connection (`le-connection-abort-by-local`)
+/// and each attempt flaps a BlueZ device, which desktop Bluetooth applets
+/// announce as connect/disconnect notifications. Lifted the moment we have
+/// no live link, so losing a peer still reconnects at once; new phones also
+/// reach us by connecting to our advertisement, which this never gates.
+const ROTATION_QUIET_MS: u64 = 300_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn ts() -> String {
     let ms = std::time::SystemTime::now()
@@ -347,6 +364,8 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
 
     // ---- Central: scan for peers advertising the service -------------------
     let blocked = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::<bluer::Address, u64>::new()));
+    // See ROTATION_QUIET_MS: until when new addresses are not chased.
+    let chase_quiet_until = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Fresh peer sightings waiting for the serialized connect slot: address
     // → (last rssi, last seen ms). The scheduler always picks the strongest
     // signal, so a desk-side phone outranks neighbors across the wall.
@@ -486,6 +505,7 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
         let blocked = blocked.clone();
         let pending = pending.clone();
         let wedge_failures = wedge_failures.clone();
+        let chase_quiet_until = chase_quiet_until.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -524,7 +544,19 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
                 {
                     continue;
                 }
+                // Already linked to someone (as central or peripheral)?
+                let others_live =
+                    !link_table.remotes.is_empty() || !link_table.writers.is_empty();
                 drop(link_table);
+                if others_live
+                    && now_ms < chase_quiet_until.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    crate::radio_log!(
+                        "{} discovery: not chasing {} (probably a peer we already have, under a rotated address)",
+                        ts(), addr
+                    );
+                    continue;
+                }
                 let uuids = device.uuids().await.unwrap_or_default().unwrap_or_default();
                 if !uuids.contains(&service_uuid) {
                     continue;
@@ -540,6 +572,7 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
                 let wedge_failures = wedge_failures.clone();
                 let blocked = blocked.clone();
                 let links = links.clone();
+                let chase_quiet_until = chase_quiet_until.clone();
                 tokio::spawn(async move {
                     let mut remote_rx = remote_rx;
                     let result = run_remote(
@@ -550,6 +583,7 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
                         &links,
                         &connect_lock,
                         &wedge_failures,
+                        others_live.then_some(&*chase_quiet_until),
                     )
                     .await;
                     if let Err(ref err) = result {
@@ -731,6 +765,9 @@ async fn run_remote(
     links: &std::sync::Arc<tokio::sync::Mutex<Links>>,
     connect_lock: &tokio::sync::Mutex<()>,
     wedge_failures: &std::sync::atomic::AtomicU32,
+    // Set when another link is already live: then a new address gets a
+    // single attempt, and its failure quiets chasing (ROTATION_QUIET_MS).
+    rotation_quiet: Option<&std::sync::atomic::AtomicU64>,
 ) -> bluer::Result<()> {
     use std::sync::atomic::Ordering;
     {
@@ -744,8 +781,17 @@ async fn run_remote(
             // and never replies, wedging the serialized connect slot for
             // everyone. Bound each attempt; bluetoothd's Disconnect cancels
             // a pending Connect, so clean up the zombie attempt too.
-            let mut retries = 2;
+            let mut retries = if rotation_quiet.is_some() { 0 } else { 2 };
             let mut backoff = 700u64;
+            let quiet_chasing = || {
+                if let Some(until) = rotation_quiet {
+                    until.store(now_ms() + ROTATION_QUIET_MS, Ordering::Relaxed);
+                    eprintln!(
+                        "{} remote {}: likely a peer we already have under a rotated address; not chasing new addresses for {}s",
+                        ts(), device.address(), ROTATION_QUIET_MS / 1000
+                    );
+                }
+            };
             loop {
                 let attempt = tokio::time::timeout(
                     Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -762,6 +808,7 @@ async fn run_remote(
                     }
                     Ok(Err(err)) => {
                         eprintln!("{} remote {}: connect failed, giving up: {err}", ts(), device.address());
+                        quiet_chasing();
                         return Err(err);
                     }
                     Err(_) => {
@@ -796,6 +843,7 @@ async fn run_remote(
                                     backoff *= 2;
                                     continue;
                                 }
+                                quiet_chasing();
                                 return Err(bluer::Error::from(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
                                     "connect timed out",

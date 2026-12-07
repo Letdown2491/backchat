@@ -308,6 +308,18 @@ impl ChatView {
     /// message routed to the current space.
     fn handle_input(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).content.to_string();
+        // A DM is sent before the composer clears: one refused for length
+        // keeps its text so it can be shortened, not retyped.
+        if !text.starts_with('/')
+            && let Space::Person(peer, _) = &self.space
+        {
+            let peer = *peer;
+            if self.store.update(cx, |store, _| store.send_dm_to(peer, &text)) {
+                self.input.update(cx, |input, _| input.reset());
+            }
+            cx.notify();
+            return;
+        }
         self.input.update(cx, |input, _| input.reset());
         if text.trim().is_empty() {
             return;
@@ -445,10 +457,8 @@ impl ChatView {
             match &self.space {
                 Space::Mesh => self.store.update(cx, |store, _| store.send_mesh(&text)),
                 Space::Channel => self.store.update(cx, |store, _| store.send_channel(&text)),
-                Space::Person(peer, _) => {
-                    let peer = *peer;
-                    self.store.update(cx, |store, _| store.send_dm_to(peer, &text));
-                }
+                // Handled above, before the composer cleared.
+                Space::Person(..) => {}
             }
         }
         cx.notify();
