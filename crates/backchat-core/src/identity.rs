@@ -50,6 +50,17 @@ impl MeshIdentity {
         vk.verify_strict(data, &sig).is_ok()
     }
 
+    /// Verify a packet's signature against every preimage a current client
+    /// accepts (see [`Packet::signing_preimages_for_verification`]). False
+    /// when the packet carries no signature.
+    pub fn verify_packet(signing_public_key: &[u8; 32], packet: &crate::Packet) -> bool {
+        let Some(sig) = packet.signature else { return false };
+        let Ok(preimages) = packet.signing_preimages_for_verification() else {
+            return false;
+        };
+        preimages.iter().any(|p| Self::verify(signing_public_key, &sig, p))
+    }
+
     /// 64-byte persistence blob: noise private ‖ signing private.
     pub fn to_bytes(&self) -> [u8; IDENTITY_BLOB_LEN] {
         let mut out = [0u8; IDENTITY_BLOB_LEN];

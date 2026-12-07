@@ -34,7 +34,22 @@ pub const FLAG_IS_RSR: u8 = 0x10;
 /// Route is only supported for v2+ packets.
 pub const MAX_ROUTE_HOPS: usize = 255;
 
+/// How a decoded packet's payload looked on the wire. Port of upstream's
+/// `WirePayloadEncoding` (iOS 2.1.1+, Android 2.2.0).
+///
+/// Signatures cover a re-encoding of the packet, and relays re-encode on TTL
+/// decrement. DEFLATE output differs between encoders (Apple `Compression`,
+/// `java.util.zip`, `flate2`), and clients disagree on when to compress, so
+/// re-encoding a received packet must reuse the bytes the originator sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WirePayload {
+    Uncompressed,
+    /// The compressed stream exactly as received, plus the decoded length it
+    /// inflated to (a guard: reused only while `payload` still has that length).
+    Compressed { stream: Vec<u8>, original_len: usize },
+}
+
+#[derive(Debug, Clone)]
 pub struct Packet {
     pub version: u8,
     pub kind: u8,
@@ -49,7 +64,29 @@ pub struct Packet {
     /// Decoded payload (compression undone on decode).
     pub payload: Vec<u8>,
     pub signature: Option<[u8; SIGNATURE_SIZE]>,
+    /// Set by [`Packet::decode`]; `None` on packets we build. Leave it alone
+    /// unless you change `payload`, in which case set it to `None`.
+    pub wire_payload: Option<WirePayload>,
 }
+
+/// Equality is about the packet's content; how its payload happened to be
+/// encoded on the wire is not part of it.
+impl PartialEq for Packet {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.kind == other.kind
+            && self.ttl == other.ttl
+            && self.timestamp == other.timestamp
+            && self.sender_id == other.sender_id
+            && self.recipient_id == other.recipient_id
+            && self.route == other.route
+            && self.is_rsr == other.is_rsr
+            && self.payload == other.payload
+            && self.signature == other.signature
+    }
+}
+
+impl Eq for Packet {}
 
 impl Packet {
     pub fn new(
@@ -70,26 +107,46 @@ impl Packet {
             is_rsr: false,
             payload,
             signature: None,
+            wire_payload: None,
         }
     }
 
-    /// Encoding used for signing: fixed TTL 0, no signature, no RSR flag.
-    /// TTL is excluded because relays decrement it without invalidating
-    /// the Ed25519 signature.
+    /// Encoding used for signing: fixed TTL 0, no signature, no RSR flag,
+    /// padded to the pre-2.0 signing bucket. TTL is excluded because relays
+    /// decrement it without invalidating the Ed25519 signature.
     ///
-    /// Upstream signs `BinaryProtocol.encode(unsignedPacket)` whose `padding`
-    /// parameter defaults to TRUE: even when the packet is *sent* unpadded
-    /// (`BLEOutboundPacketPolicy.padsBLEFrame` returns false for announces and
-    /// messages). So signatures cover the whole-frame bucket-padded form;
-    /// sign unpadded and every client rejects your packets.
+    /// Signatures cover the bucket-padded form even when the packet is *sent*
+    /// unpadded; sign unpadded and every client rejects your packets. The
+    /// bucket table is the old one (`padding::signing_block_size`), not the
+    /// 256-byte wire stride: iOS 1.x and Android verify with it.
     pub fn to_signing_bytes(&self) -> Result<Vec<u8>, PacketEncodeError> {
+        let unsigned = self.unsigned_encoding()?;
+        Ok(padding::pad(&unsigned, padding::signing_block_size(unsigned.len())))
+    }
+
+    /// Preimages a verifier accepts: the signing preimage, and for some frame
+    /// sizes also the wire-padded form that iOS 2.0.0 and 2.1.0 signed.
+    pub fn signing_preimages_for_verification(&self) -> Result<Vec<Vec<u8>>, PacketEncodeError> {
+        let unsigned = self.unsigned_encoding()?;
+        let preimage = padding::pad(&unsigned, padding::signing_block_size(unsigned.len()));
+        let wire_padded = padding::pad(&unsigned, padding::wire_block_size(unsigned.len()));
+        Ok(if wire_padded.len() == preimage.len() {
+            vec![preimage]
+        } else {
+            vec![preimage, wire_padded]
+        })
+    }
+
+    /// The unpadded frame a signature is computed over. Keeps `wire_payload`
+    /// so the preimage uses the originator's payload bytes.
+    fn unsigned_encoding(&self) -> Result<Vec<u8>, PacketEncodeError> {
         let unsigned = Packet {
             signature: None,
             is_rsr: false,
             ttl: 0,
             ..self.clone()
         };
-        unsigned.encode(true)
+        unsigned.encode(false)
     }
 
     pub fn encode(&self, padding: bool) -> Result<Vec<u8>, PacketEncodeError> {
@@ -99,19 +156,35 @@ impl Packet {
         }
         let length_field_bytes = if self.version == 2 { 4 } else { 2 };
 
-        // Compression: only when beneficial and representable in the length field.
+        // Compression. A decoded packet reproduces the payload encoding it
+        // arrived with (see `WirePayload`); a new one compresses only when it
+        // pays, fits the length field and stays inside the decoder's ratio cap.
+        let max_representable = if self.version == 2 { u32::MAX as usize } else { u16::MAX as usize };
         let mut payload = self.payload.clone();
         let mut is_compressed = false;
         let mut original_payload_size: Option<usize> = None;
-        if compression::should_compress(&payload) {
-            let max_representable =
-                if self.version == 2 { u32::MAX as usize } else { u16::MAX as usize };
-            if payload.len() <= max_representable
-                && let Some(compressed) = compression::compress(&payload)
+        match &self.wire_payload {
+            Some(WirePayload::Compressed { stream, original_len })
+                if *original_len == self.payload.len() =>
             {
+                if stream.is_empty() || payload.len() > max_representable {
+                    return Err(PacketEncodeError::PayloadTooLong(payload.len()));
+                }
                 original_payload_size = Some(payload.len());
-                payload = compressed;
+                payload = stream.clone();
                 is_compressed = true;
+            }
+            Some(WirePayload::Uncompressed) => {}
+            _ => {
+                if compression::should_compress(&payload)
+                    && payload.len() <= max_representable
+                    && let Some(compressed) = compression::compress(&payload)
+                    && payload.len() <= compressed.len().saturating_mul(crate::limits::max_deflate_ratio(self.kind))
+                {
+                    original_payload_size = Some(payload.len());
+                    payload = compressed;
+                    is_compressed = true;
+                }
             }
         }
 
@@ -206,7 +279,7 @@ impl Packet {
         }
 
         if padding {
-            let target = padding::optimal_block_size(data.len());
+            let target = padding::wire_block_size(data.len());
             Ok(padding::pad(&data, target))
         } else {
             Ok(data)
@@ -280,6 +353,7 @@ impl Packet {
         }
 
         let max_payload = crate::limits::max_payload_bytes(kind);
+        let wire_payload;
         let payload = if is_compressed {
             if payload_length < length_field_bytes {
                 return Err(PacketDecodeError::Truncated);
@@ -297,16 +371,18 @@ impl Packet {
                 return Err(PacketDecodeError::Truncated);
             }
             let compressed = read(compressed_size)?;
-            if original_size > compressed_size * crate::limits::MAX_DEFLATE_RATIO {
+            if original_size > compressed_size * crate::limits::max_deflate_ratio(kind) {
                 return Err(PacketDecodeError::ImpossibleCompression);
             }
             let decompressed = compression::decompress(compressed, original_size)
                 .ok_or(PacketDecodeError::BadCompression)?;
+            wire_payload = WirePayload::Compressed { stream: compressed.to_vec(), original_len: original_size };
             decompressed
         } else {
             if payload_length > max_payload {
                 return Err(PacketDecodeError::PayloadTooLong);
             }
+            wire_payload = WirePayload::Uncompressed;
             read(payload_length)?.to_vec()
         };
 
@@ -327,6 +403,7 @@ impl Packet {
             is_rsr,
             payload,
             signature,
+            wire_payload: Some(wire_payload),
         })
     }
 }

@@ -8,13 +8,13 @@
 //! - [`packet`]: BinaryProtocol port: header v1/v2, flags, compression, route
 //! - [`message_type`]: message type table with its reserved-history rules
 //! - [`peer_id`]: prefixed hex peer IDs and stable derivation
-//! - [`padding`]: Noise-frame bucket padding
+//! - [`padding`]: wire and signing bucket padding
 //! - [`capabilities`]: PeerCapabilities bits, canonical encoding
 //! - [`limits`]: per-type payload ceilings and deflate ratio checks
 //! - [`tlv`]: announce / private message / authenticated peer state TLVs
 //! - [`noise`]: Noise_XX_25519_ChaChaPoly_SHA256 sessions (via snow)
 //! - [`noise_payload`]: typed payloads inside noiseEncrypted
-//! - [`compression`]: zlib policy (compress when payload > 256 bytes)
+//! - [`compression`]: raw DEFLATE policy (threshold + entropy check)
 
 pub mod capabilities;
 pub mod compression;
@@ -29,5 +29,5 @@ pub mod padding;
 pub mod peer_id;
 pub mod tlv;
 
-pub use packet::{Packet, PacketDecodeError, PacketEncodeError};
+pub use packet::{Packet, PacketDecodeError, PacketEncodeError, WirePayload};
 pub use peer_id::PeerId;

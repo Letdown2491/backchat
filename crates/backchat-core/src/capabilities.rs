@@ -18,6 +18,10 @@ impl PeerCapabilities {
     pub const PRIVATE_MEDIA: Self = Self(1 << 8);
     pub const PRIVATE_MEDIA_RECEIPTS: Self = Self(1 << 9);
     pub const NON_DESTRUCTIVE_NOISE_REPLACEMENT: Self = Self(1 << 10);
+    /// Ultra Wideband ranging (iOS 2.2). Never set by backchat.
+    pub const UWB_RANGING: Self = Self(1 << 11);
+    /// Attached LoRa bridge (iOS 2.2). Never set by backchat.
+    pub const LORA_BRIDGE: Self = Self(1 << 12);
 
     /// Canonical minimal little-endian encoding.
     pub fn encode(&self) -> Vec<u8> {
