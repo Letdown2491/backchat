@@ -42,6 +42,41 @@ pub const PENDING_HANDSHAKE_EXPIRY_MS: u64 = 30_000;
 /// Queued DMs waiting for a handshake, total across peers.
 pub const OUTBOX_CAP: usize = 64;
 
+/// Which frames are padded on BLE (upstream `BLEOutboundPacketPolicy
+/// .padsBLEFrame`): Noise traffic only, so a DM's length does not show on
+/// the air. Everything else goes out at its natural length.
+pub fn pads_ble_frame(kind: u8) -> bool {
+    kind == MessageType::NoiseEncrypted as u8 || kind == MessageType::NoiseHandshake as u8
+}
+
+/// Encode `packet` for the radio the way upstream's outbound transport does,
+/// for originated and relayed packets alike: pad by [`pads_ble_frame`], then
+/// split into fragments when the frame exceeds one BLE write. `to` picks
+/// unicast to a peer's link or a broadcast to every link.
+pub fn outbound(packet: &Packet, to: Option<[u8; 8]>) -> Vec<Action> {
+    let wrap = |bytes| match to {
+        Some(peer) => Action::SendTo(peer, bytes),
+        None => Action::Broadcast(bytes),
+    };
+    let Ok(encoded) = packet.encode(pads_ble_frame(packet.kind)) else {
+        return vec![];
+    };
+    if !crate::fragment::needs_fragmentation(encoded.len()) {
+        return vec![wrap(encoded)];
+    }
+    crate::fragment::plan_fragments(
+        packet.sender_id,
+        packet.recipient_id,
+        packet.timestamp,
+        packet.ttl,
+        &encoded,
+    )
+    .iter()
+    .filter_map(|fragment| fragment.encode(false).ok())
+    .map(wrap)
+    .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Engine I/O surface
 // ---------------------------------------------------------------------------
@@ -204,23 +239,28 @@ impl Engine {
         let addressed_to_us = packet.recipient_id == Some(self.peer_id());
         let mut actions = Vec::new();
 
+        // Dedup first: a copy we have already seen is neither relayed nor
+        // processed, or every duplicate arriving from another neighbor would
+        // be flooded again. Fragments are dedup'd per fragment here, and the
+        // reassembled packet re-enters (with `reassembled`) for its own check.
+        let id = packet_id(&packet);
+        if !self.dedup.check_and_insert(id, now_ms) {
+            return actions;
+        }
+
         // Relay before processing (TTL decrement), like upstream relays then
         // delivers. Packets addressed to us are terminal: never relayed.
         // Upstream relays anything with TTL left, including forwarding a
-        // TTL-1 packet as TTL-0 (PacketRelayManager: stop only at 0).
-        if !reassembled && !addressed_to_us && packet.ttl > 0 {
+        // TTL-1 packet as TTL-0 (PacketRelayManager: stop only at 0), but
+        // since 2.2 not a packet type it does not know: a new type sent
+        // whole reaches only nodes that understand it (fragments still relay).
+        // The re-encode reuses the received payload bytes (`wire_payload`),
+        // so the originator's signature stays valid on the next hop.
+        let known_type = MessageType::from_u8(packet.kind).is_some();
+        if !reassembled && !addressed_to_us && packet.ttl > 0 && known_type {
             let mut forward = packet.clone();
             forward.ttl -= 1;
-            if let Ok(encoded) = forward.encode(false) {
-                actions.push(Action::Broadcast(encoded));
-            }
-        }
-
-        // Dedup: fragments bypass it entirely (they re-enter as a reassembled
-        // packet which IS dedup'd normally).
-        let id = packet_id(&packet);
-        if !reassembled && !self.dedup.check_and_insert(id, now_ms) {
-            return actions;
+            actions.extend(outbound(&forward, None));
         }
 
         match packet.kind {
@@ -249,8 +289,7 @@ impl Engine {
         if derived.mesh_bytes() != Some(sender_id) {
             return;
         }
-        let Some(sig) = packet.signature else { return };
-        if !MeshIdentity::verify(&announce.signing_public_key, &sig, &packet.to_signing_bytes().unwrap_or_default()) {
+        if !MeshIdentity::verify_packet(&announce.signing_public_key, packet) {
             return;
         }
 
@@ -293,11 +332,10 @@ impl Engine {
             .get(&sender_id)
             .map(|p| p.nickname.clone())
             .unwrap_or_else(|| hex::encode(&sender_id[..2]));
-        if let (Some(sig), Some(peer)) = (packet.signature, self.registry.get(&sender_id)) {
-            let Ok(signing_bytes) = packet.to_signing_bytes() else { return };
-            if !MeshIdentity::verify(&peer.signing_public_key, &sig, &signing_bytes) {
-                return;
-            }
+        if let (Some(_), Some(peer)) = (packet.signature, self.registry.get(&sender_id))
+            && !MeshIdentity::verify_packet(&peer.signing_public_key, packet)
+        {
+            return;
         }
         // Keep broadcast messages for gossip sync (upstream keeps only
         // recipient-less broadcasts).
@@ -326,9 +364,7 @@ impl Engine {
         for stored in self.sync_announces.values().chain(self.sync_messages.iter()) {
             let mut out = stored.clone();
             out.ttl = SYNC_TTL_HOPS;
-            if let Ok(encoded) = out.encode(false) {
-                actions.push(Action::SendTo(requester, encoded));
-            }
+            actions.extend(outbound(&out, Some(requester)));
         }
     }
 
@@ -353,9 +389,7 @@ impl Engine {
                             DEFAULT_TTL,
                         );
                         reply.recipient_id = Some(sender_id);
-                        if let Ok(encoded) = reply.encode(false) {
-                            actions.push(Action::SendTo(sender_id, encoded));
-                        }
+                        actions.extend(outbound(&reply, Some(sender_id)));
                     }
                     Err(_) => {}
                 }
@@ -374,9 +408,7 @@ impl Engine {
                             DEFAULT_TTL,
                         );
                         reply.recipient_id = Some(sender_id);
-                        if let Ok(encoded) = reply.encode(false) {
-                            actions.push(Action::SendTo(sender_id, encoded));
-                        }
+                        actions.extend(outbound(&reply, Some(sender_id)));
                         self.flush_outbox(sender_id, now_ms, actions);
                     }
                 }
@@ -496,26 +528,8 @@ impl Engine {
         );
         packet.signature =
             Some(self.identity.sign(&packet.to_signing_bytes().expect("signable")).to_bytes());
-        let encoded = match packet.encode(false) {
-            Ok(encoded) => encoded,
-            Err(_) => return vec![],
-        };
         // Long public messages go out as fragments of the full packet binary.
-        if crate::fragment::needs_fragmentation(encoded.len()) {
-            let frags = crate::fragment::plan_fragments(
-                self.peer_id(),
-                None,
-                packet.timestamp,
-                DEFAULT_TTL,
-                &encoded,
-            );
-            return frags
-                .iter()
-                .filter_map(|f| f.encode(false).ok())
-                .map(Action::Broadcast)
-                .collect();
-        }
-        vec![Action::Broadcast(encoded)]
+        outbound(&packet, None)
     }
 
     /// Send a private message; initiates a Noise handshake first if needed
@@ -537,9 +551,7 @@ impl Engine {
             return vec![];
         }
         if !self.pending_handshakes.contains_key(&peer) {
-            if let Some(action) = self.initiate_handshake(peer, now_ms) {
-                actions.push(action);
-            }
+            actions.extend(self.initiate_handshake(peer, now_ms));
             // Tell the UI the message is queued behind a handshake, not lost.
             actions.push(Action::Event(MeshEvent::DmPending { peer_id: peer }));
         }
@@ -618,9 +630,9 @@ impl Engine {
         Some(pending)
     }
 
-    fn initiate_handshake(&mut self, peer: [u8; 8], now_ms: u64) -> Option<Action> {
+    fn initiate_handshake(&mut self, peer: [u8; 8], now_ms: u64) -> Vec<Action> {
         let mut initiator = HandshakeInitiator::new(self.identity.noise.clone());
-        let msg1 = initiator.step1().ok()?;
+        let Ok(msg1) = initiator.step1() else { return vec![] };
         self.insert_pending(peer, PendingHandshake::Initiating(initiator), now_ms);
         let mut packet = Packet::new(
             MessageType::NoiseHandshake,
@@ -630,7 +642,7 @@ impl Engine {
             DEFAULT_TTL,
         );
         packet.recipient_id = Some(peer);
-        Some(Action::SendTo(peer, packet.encode(false).ok()?))
+        outbound(&packet, Some(peer))
     }
 
     fn establish(&mut self, peer: [u8; 8], completed: CompletedHandshake, actions: &mut Vec<Action>) {
@@ -662,10 +674,9 @@ impl Engine {
             DEFAULT_TTL,
         );
         packet.recipient_id = Some(peer);
-        match packet.encode(false) {
-            Ok(encoded) => vec![Action::SendTo(peer, encoded)],
-            Err(_) => vec![],
-        }
+        // Padded to the wire bucket; a frame past one BLE write (any DM over
+        // roughly 200 bytes pads to 512) goes out as directed fragments.
+        outbound(&packet, Some(peer))
     }
 
     fn flush_outbox(&mut self, peer: [u8; 8], now_ms: u64, actions: &mut Vec<Action>) {

@@ -391,3 +391,116 @@ fn the_dm_outbox_is_bounded() {
         a.engine.outbox_len()
     );
 }
+
+#[test]
+fn a_duplicate_is_not_relayed_again() {
+    let mut a = Sim::new();
+    let mut relay = Sim::new();
+    for action in a.engine.send_public("only once", now()) {
+        a.take(action);
+    }
+    let frames = a.drain();
+    for bytes in &frames {
+        relay.feed(bytes);
+    }
+    assert_eq!(relay.drain().len(), 1, "first copy is relayed");
+
+    // The same packet arriving again from another neighbor is dropped.
+    for bytes in &frames {
+        relay.feed(bytes);
+    }
+    assert!(relay.drain().is_empty(), "duplicate must not be flooded again");
+}
+
+#[test]
+fn an_unknown_packet_type_is_not_relayed() {
+    let sender = MeshIdentity::generate();
+    let mut packet = backchat_core::Packet::new(
+        backchat_core::message_type::MessageType::Message,
+        sender.peer_id().mesh_bytes().unwrap(),
+        now(),
+        b"from the future".to_vec(),
+        7,
+    );
+    packet.kind = 0x7E; // not in the message type table
+    let mut relay = Sim::new();
+    relay.feed(&packet.encode(false).unwrap());
+    assert!(relay.drain().is_empty());
+}
+
+/// Upstream's interop vectors: a phone's packet compressed by its own DEFLATE
+/// encoder, or sent uncompressed where we would compress, is relayed with the
+/// originator's payload bytes untouched; only the TTL byte changes.
+#[test]
+fn relayed_phone_packets_keep_their_wire_payload() {
+    let raw = include_str!("../../../fixtures/wire-format-test-vectors.json");
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let mut checked = 0;
+    for case in v["wirePayloadInterop"]["cases"].as_array().unwrap() {
+        if !case["recipientID"].is_null() {
+            continue; // directed elsewhere: covered by the core vector test
+        }
+        let wire = hex::decode(case["wireFrameHex"].as_str().unwrap()).unwrap();
+        let mut relay = Sim::new();
+        relay.feed(&wire);
+        let out = relay.drain();
+        assert_eq!(out.len(), 1, "{}", case["name"]);
+        let mut expected = wire.clone();
+        expected[2] -= 1; // TTL
+        assert_eq!(out[0], expected, "{}", case["name"]);
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+}
+
+/// Noise frames are padded to the wire bucket (upstream `padsBLEFrame`), so
+/// a long DM pads past one BLE write and must travel as directed fragments.
+#[test]
+fn a_long_dm_goes_out_padded_as_directed_fragments() {
+    use backchat_core::message_type::MessageType;
+    use backchat_core::Packet;
+
+    let mut a = Sim::new();
+    let mut b = Sim::new();
+    a.announce();
+    deliver(&mut a, &mut b);
+    deliver(&mut b, &mut a);
+    a.drain();
+    let b_id = b.peer_id();
+
+    // Short DM first: completes the handshake; every Noise frame is padded.
+    for action in a.engine.send_private(b_id, "hi", now()) {
+        a.take(action);
+    }
+    let msg1 = a.drain();
+    assert_eq!(msg1.len(), 1);
+    assert_eq!(msg1[0].len() % 256, 0, "handshake frame is bucket-padded");
+    for bytes in &msg1 {
+        b.feed(bytes);
+    }
+    deliver(&mut b, &mut a);
+    let finish = a.drain(); // msg3 + the sealed "hi"
+    assert!(finish.iter().all(|f| f.len() % 256 == 0), "Noise frames are bucket-padded");
+    for bytes in &finish {
+        b.feed(bytes);
+    }
+    assert!(matches!(b.events.last(), Some(MeshEvent::PrivateMessage { content, .. }) if content == "hi"));
+
+    // A DM near the 255-byte limit pads to 512, past one write.
+    let long = "x".repeat(240);
+    for action in a.engine.send_private(b_id, &long, now()) {
+        a.take(action);
+    }
+    let frames = a.drain();
+    assert!(frames.len() > 1, "split into fragments");
+    for bytes in &frames {
+        let fragment = Packet::decode(bytes).unwrap();
+        assert_eq!(fragment.kind, MessageType::Fragment as u8);
+        assert_eq!(fragment.recipient_id, Some(b_id), "fragments stay directed");
+        assert!(bytes.len() <= backchat_ble::BLE_MAX_WRITE);
+    }
+    for bytes in &frames {
+        b.feed(bytes);
+    }
+    assert!(matches!(b.events.last(), Some(MeshEvent::PrivateMessage { content, .. }) if *content == long));
+}

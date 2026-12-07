@@ -32,19 +32,50 @@ pub fn plan_fragments(
     ttl: u8,
     encoded: &[u8],
 ) -> Vec<Packet> {
-    let total = encoded.len().div_ceil(BLE_DEFAULT_FRAGMENT_SIZE);
-    let mut frag_id = [0u8; 8];
     // Fragment ids only need to be unique per sender per few minutes.
-    let mut id_seed = [sender_id[..4].to_vec(), encoded.len().to_be_bytes().to_vec(), (timestamp as u128 & 0xFFFF_FFFF_FFFF).to_be_bytes().to_vec()].concat();
+    let id_seed = [
+        sender_id[..4].to_vec(),
+        encoded.len().to_be_bytes().to_vec(),
+        (timestamp as u128 & 0xFFFF_FFFF_FFFF).to_be_bytes().to_vec(),
+    ]
+    .concat();
     let digest = <sha2::Sha256 as sha2::Digest>::digest(&id_seed);
+    let mut frag_id = [0u8; 8];
     frag_id.copy_from_slice(&digest[..8]);
-    id_seed.clear();
+    plan_fragments_with(sender_id, recipient, timestamp, ttl, encoded, chunk_size_for(recipient), frag_id)
+}
 
-    (0..total)
-        .map(|i| {
-            let start = i * BLE_DEFAULT_FRAGMENT_SIZE;
-            let end = ((start + BLE_DEFAULT_FRAGMENT_SIZE) as usize).min(encoded.len());
-            let chunk = &encoded[start..end];
+/// Chunk size that keeps every fragment frame within one BLE write.
+///
+/// Upstream's 469-byte chunk makes a broadcast fragment 504 bytes but a
+/// directed one 512 (the recipient id adds 8): phones write 512-byte frames
+/// whole (their fragmenting threshold is `> 512`, MTU 517). We cap writes at
+/// [`BLE_MAX_WRITE`] (509), so directed fragments carry 8 bytes less. Chunk
+/// size is not a wire contract: receivers reassemble any chunking.
+pub fn chunk_size_for(recipient: Option<[u8; 8]>) -> usize {
+    match recipient {
+        Some(_) => BLE_DEFAULT_FRAGMENT_SIZE - backchat_core::packet::RECIPIENT_ID_SIZE,
+        None => BLE_DEFAULT_FRAGMENT_SIZE,
+    }
+}
+
+/// [`plan_fragments`] with an explicit chunk size and fragment id, so the
+/// layout can be checked against upstream's vectors.
+/// Fragment payload: `[8B id][2B index][2B total][1B original type][chunk]`.
+pub fn plan_fragments_with(
+    sender_id: [u8; 8],
+    recipient: Option<[u8; 8]>,
+    timestamp: u64,
+    ttl: u8,
+    encoded: &[u8],
+    chunk_size: usize,
+    frag_id: [u8; 8],
+) -> Vec<Packet> {
+    let total = encoded.len().div_ceil(chunk_size);
+    encoded
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(i, chunk)| {
             let mut payload = Vec::with_capacity(13 + chunk.len());
             payload.extend_from_slice(&frag_id);
             payload.extend_from_slice(&(i as u16).to_be_bytes());
