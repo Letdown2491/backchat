@@ -145,6 +145,8 @@ already exists.
 
 Outbound frames, originated or relayed, go through `ble::engine::outbound`, the port of upstream's outbound transport: `noiseEncrypted` and `noiseHandshake` are padded to the wire buckets (`padsBLEFrame`), and anything over one write is fragmented, directed fragments keeping the recipient. Deviation: phones write frames up to 512 bytes whole (iOS and Android fragment only above 512; Android requests MTU 517), while we cap writes at 509 (`BLE_MAX_WRITE`, MTU 512 minus the ATT header). So we fragment 510 to 512 byte frames the phones would send whole, and directed fragments carry an 8-byte smaller chunk (461) to stay within 509. Harmless on the wire; raise the cap to 512 once the MTU BlueZ negotiates with phones is confirmed on a device.
 
+Split horizon: relays (`Action::Relay`) skip the link the packet arrived on. Central links are skipped exactly. Peripheral notifications go through StartNotify, so BlueZ sends each one to every subscribed central and none can be left out individually; we skip the notification only when the sender is the one central heard from on that side in the last 60 seconds. Upstream excludes every link that has delivered a copy; we exclude only the first ingress.
+
 Upstream's adaptive relay probability (PacketRelayManager, kicks in
 above 10 peers: 0.85 @ ≤30 … 0.4 @ >100) is also not ported - always
 relay below that scale.

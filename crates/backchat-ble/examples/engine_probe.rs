@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
             raw = inbound_rx.recv() => {
-                let Some(raw) = raw else { return Ok(()) };
+                let Some((raw, _)) = raw else { return Ok(()) };
                 let packet = match Packet::decode(&raw) {
                     Ok(p) => p,
                     Err(e) => {
@@ -103,7 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             other => eprintln!("probe: EVENT {other:?}"),
                         },
-                        Action::Broadcast(bytes) | Action::SendTo(_, bytes) => {
+                        Action::Broadcast(bytes) | Action::Relay(bytes) | Action::SendTo(_, bytes) => {
                             // Forward everything the engine emits (greets,
                             // replies); the link treats every frame as a
                             // broadcast write.

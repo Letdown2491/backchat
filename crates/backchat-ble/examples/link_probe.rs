@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         match inbound_rx.recv().await {
-            Some(bytes) => eprintln!(
+            Some((bytes, _)) => eprintln!(
                 "probe: INBOUND {} bytes: {:02x?}",
                 bytes.len(),
                 &bytes[..bytes.len().min(32)]

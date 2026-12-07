@@ -35,7 +35,7 @@ impl Sim {
 
     fn take(&mut self, action: Action) {
         match action {
-            Action::Broadcast(bytes) | Action::SendTo(_, bytes) => {
+            Action::Broadcast(bytes) | Action::Relay(bytes) | Action::SendTo(_, bytes) => {
                 self.out.push(bytes);
             }
             Action::Event(event) => self.events.push(event),
@@ -503,4 +503,19 @@ fn a_long_dm_goes_out_padded_as_directed_fragments() {
         b.feed(bytes);
     }
     assert!(matches!(b.events.last(), Some(MeshEvent::PrivateMessage { content, .. }) if *content == long));
+}
+
+/// Split horizon lives in the link, keyed on `Action::Relay`: the relayed
+/// copy must be a `Relay`, while our reply to the same packet (the greeting
+/// announce) is a `Broadcast` that has to reach the sender.
+#[test]
+fn relays_are_marked_so_the_link_can_skip_the_sender() {
+    let mut a = Sim::new();
+    let action = a.engine.announce_action(now());
+    let Action::Broadcast(frame) = action else { panic!("announce is a broadcast") };
+
+    let mut relay = Engine::new(MeshIdentity::generate(), "relay".into());
+    let actions = relay.on_bytes(&frame, now());
+    assert!(actions.iter().any(|a| matches!(a, Action::Relay(_))), "the relayed announce");
+    assert!(actions.iter().any(|a| matches!(a, Action::Broadcast(_))), "the greeting announce");
 }

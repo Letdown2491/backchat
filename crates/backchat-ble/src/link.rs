@@ -79,8 +79,23 @@ use crate::{MeshConfig, CHARACTERISTIC_UUID};
 
 /// Raw packet bytes destined for the radio (broadcast in v1).
 pub type OutboundTx = mpsc::Sender<Vec<u8>>;
-/// Raw packet bytes received from any radio path.
-pub type InboundTx = mpsc::Sender<Vec<u8>>;
+/// A relayed frame and the link it arrived on, which the relay skips.
+pub type RelayTx = mpsc::Sender<(Vec<u8>, Ingress)>;
+/// Raw packet bytes received from any radio path, tagged with that path.
+pub type InboundTx = mpsc::Sender<(Vec<u8>, Ingress)>;
+
+/// Where an inbound frame came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ingress {
+    /// A notification on a link we opened as central, to this address.
+    Central(bluer::Address),
+    /// A write from a central connected to our GATT server.
+    Peripheral(bluer::Address),
+}
+
+/// A central that wrote to us this recently counts as still connected on
+/// the peripheral side (bitchat phones announce every 15-30 s).
+const PERIPHERAL_FRESH_MS: u64 = 60_000;
 
 /// Shared link state: peripheral notify sinks (one per subscribed
 /// central), connected remote devices (central role), and which mesh peer
@@ -101,9 +116,12 @@ struct Links {
 /// Tear down by aborting [`LinkHandle::task`] and [`LinkHandle::discovery`].
 pub struct LinkHandle {
     /// Raw packets received from any radio path.
-    pub inbound_rx: mpsc::Receiver<Vec<u8>>,
+    pub inbound_rx: mpsc::Receiver<(Vec<u8>, Ingress)>,
     /// Raw packets to transmit.
     pub outbound_tx: OutboundTx,
+    /// Relayed packets: sent like `outbound_tx`, except not back over the
+    /// link they arrived on (split horizon).
+    pub relay_tx: RelayTx,
     /// Consecutive adapter-level connect failures (NotReady) that suggest
     /// the adapter itself is wedged; cleared on any successful connect.
     pub wedge_failures: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -206,8 +224,14 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
     let connect_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let wedge_failures = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let dbus_dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (inbound_tx, inbound_rx) = mpsc::channel::<(Vec<u8>, Ingress)>(256);
     let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (relay_tx, relay_rx) = mpsc::channel::<(Vec<u8>, Ingress)>(256);
+    // Centrals that wrote to our GATT server, and when (see PERIPHERAL_FRESH_MS).
+    // A std mutex on its own: the write callback must not wait on `links`,
+    // which the transmit pump holds across notify timeouts.
+    let peripheral_seen =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::<bluer::Address, u64>::new()));
 
     // ---- Peripheral: advertisement + local GATT ----------------------------
     // Advertisement ownership lives in the watchdog task. bluetoothd
@@ -301,15 +325,22 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
     // Both write flags are set: Android bitchat writes without response,
     // accepting with-response too costs nothing.
     let inbound_for_write = inbound_tx.clone();
+    let seen_for_write = peripheral_seen.clone();
     let write_fun: bluer::gatt::local::CharacteristicWriteFun = Box::new(
         move |value: Vec<u8>, req: bluer::gatt::local::CharacteristicWriteRequest| {
             let inbound_tx = inbound_for_write.clone();
+            let seen = seen_for_write.clone();
             Box::pin(async move {
                 crate::radio_log!(
                     "{} peripheral: packet ({:?}, {} bytes) from {}",
                     ts(), req.op_type, value.len(), req.device_address
                 );
-                if inbound_tx.send(value).await.is_err() {
+                if let Ok(mut seen) = seen.lock() {
+                    let now = now_ms();
+                    seen.retain(|_, at| now.saturating_sub(*at) < PERIPHERAL_FRESH_MS);
+                    seen.insert(req.device_address, now);
+                }
+                if inbound_tx.send((value, Ingress::Peripheral(req.device_address))).await.is_err() {
                     eprintln!("{} peripheral: inbound drop: engine gone", ts());
                 }
                 Ok(())
@@ -652,7 +683,36 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
     // as a fresh writer if the peer actually wants notifications.
     let task = tokio::spawn(async move {
         let mut outbound_rx = outbound_rx;
-        while let Some(bytes) = outbound_rx.recv().await {
+        let mut relay_rx = relay_rx;
+        loop {
+            let (bytes, except) = tokio::select! {
+                frame = outbound_rx.recv() => match frame {
+                    Some(bytes) => (bytes, None),
+                    None => break,
+                },
+                frame = relay_rx.recv() => match frame {
+                    Some((bytes, ingress)) => (bytes, Some(ingress)),
+                    None => break,
+                },
+            };
+            // Split horizon (upstream excludes every link that delivered
+            // the packet). A central link is skipped exactly. Peripheral
+            // notifications go to every subscribed central at once
+            // (StartNotify), so they are skipped only when the sender is
+            // the one central recently heard from on that side.
+            let skip_writers = match except {
+                Some(Ingress::Peripheral(from)) => peripheral_seen.lock().is_ok_and(|seen| {
+                    let now = now_ms();
+                    seen.iter()
+                        .filter(|(_, at)| now.saturating_sub(**at) < PERIPHERAL_FRESH_MS)
+                        .all(|(addr, _)| *addr == from)
+                }),
+                _ => false,
+            };
+            let skip_remote = match except {
+                Some(Ingress::Central(from)) => Some(from),
+                _ => None,
+            };
             let mut links = links.lock().await;
             crate::radio_log!(
                 "{} transmit: {} bytes → {} peripheral subscriber(s), {} central link(s)",
@@ -679,8 +739,14 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
                     }
                 }
             }
+            if skip_writers || skip_remote.is_some() {
+                crate::radio_log!("{} transmit: relay skips the link it arrived on ({except:?})", ts());
+            }
             let mut dead = Vec::new();
             for (i, writer) in links.writers.iter_mut().enumerate() {
+                if skip_writers {
+                    break;
+                }
                 match tokio::time::timeout(Duration::from_secs(5), writer.notify(bytes.clone())).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
@@ -696,7 +762,10 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
             for i in dead.into_iter().rev() {
                 links.writers.remove(i);
             }
-            for remote in links.remotes.values() {
+            for (addr, remote) in links.remotes.iter() {
+                if skip_remote == Some(*addr) {
+                    continue;
+                }
                 if let Err(e) = remote.try_send(bytes.clone()) {
                     crate::radio_log!("{} transmit: central write failed: {e}", ts());
                 }
@@ -707,6 +776,7 @@ pub async fn spawn(config: &MeshConfig, heal_power_cycle: bool) -> Result<LinkHa
     Ok(LinkHandle {
         inbound_rx,
         outbound_tx,
+        relay_tx,
         wedge_failures,
         dbus_dead,
         task,
@@ -973,7 +1043,7 @@ async fn run_remote(
                     Some(bytes) => {
                         crate::radio_log!("{} remote {}: notification ({} bytes)", ts(), device.address(), bytes.len());
                         learn_peer(&bytes, device.address(), links);
-                        if inbound_tx.send(bytes).await.is_err() {
+                        if inbound_tx.send((bytes, Ingress::Central(device.address()))).await.is_err() {
                             return Ok(());
                         }
                     }

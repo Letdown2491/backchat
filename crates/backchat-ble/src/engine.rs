@@ -84,8 +84,11 @@ pub fn outbound(packet: &Packet, to: Option<[u8; 8]>) -> Vec<Action> {
 /// What the radio layer should do, produced by the engine.
 #[derive(Debug, Clone)]
 pub enum Action {
-    /// Flood to every connected link (relay path decrements TTL).
+    /// Flood to every connected link.
     Broadcast(Vec<u8>),
+    /// A relayed frame (TTL already decremented): flood like `Broadcast`,
+    /// except back over the link the original arrived on (split horizon).
+    Relay(Vec<u8>),
     /// Unicast to a specific peer via its bound link.
     SendTo([u8; 8], Vec<u8>),
     /// Something the UI should see.
@@ -260,7 +263,10 @@ impl Engine {
         if !reassembled && !addressed_to_us && packet.ttl > 0 && known_type {
             let mut forward = packet.clone();
             forward.ttl -= 1;
-            actions.extend(outbound(&forward, None));
+            actions.extend(outbound(&forward, None).into_iter().map(|action| match action {
+                Action::Broadcast(bytes) => Action::Relay(bytes),
+                other => other,
+            }));
         }
 
         match packet.kind {

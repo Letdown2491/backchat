@@ -94,14 +94,19 @@ fn now_ms() -> u64 {
 /// Execute one engine action; returns true when the node should stop.
 async fn dispatch(
     action: Action,
-    outbound_tx: &mpsc::Sender<Vec<u8>>,
+    link: &link::LinkHandle,
+    ingress: Option<link::Ingress>,
     events_tx: &mpsc::Sender<MeshEvent>,
 ) -> bool {
     match action {
-        // v1 link layer has no per-peer link table; unicast frames are
-        // flooded like broadcasts and routed by the recipients themselves.
-        Action::Broadcast(bytes) | Action::SendTo(_, bytes) => {
-            outbound_tx.send(bytes).await.is_err()
+        // Relays skip the link the original arrived on, when we know it.
+        Action::Relay(bytes) if ingress.is_some() => {
+            link.relay_tx.send((bytes, ingress.expect("checked"))).await.is_err()
+        }
+        // The link routes unicast frames to a peer's known link itself and
+        // floods otherwise.
+        Action::Broadcast(bytes) | Action::Relay(bytes) | Action::SendTo(_, bytes) => {
+            link.outbound_tx.send(bytes).await.is_err()
         }
         Action::Event(event) => events_tx.send(event).await.is_err(),
     }
@@ -146,7 +151,7 @@ pub async fn spawn(config: MeshConfig) -> Result<NodeHandle, NodeError> {
             }
         };
 
-        if dispatch(engine.announce_action(now_ms()), &link.outbound_tx, &events_tx).await {
+        if dispatch(engine.announce_action(now_ms()), &link, None, &events_tx).await {
             return;
         }
 
@@ -200,7 +205,7 @@ pub async fn spawn(config: MeshConfig) -> Result<NodeHandle, NodeError> {
 
             tokio::select! {
                 raw = link.inbound_rx.recv() => {
-                    let Some(raw) = raw else {
+                    let Some((raw, ingress)) = raw else {
                         // Link task ended (adapter reset, fatal bluer error):
                         // rebuild the radio instead of taking the node down.
                         eprintln!("node: link ended: restarting");
@@ -221,22 +226,25 @@ pub async fn spawn(config: MeshConfig) -> Result<NodeHandle, NodeError> {
                         continue;
                     };
                     last_inbound_ms = now_ms();
-                    let mut actions = engine.on_bytes(&raw, now_ms());
-                    actions.extend(engine.tick(now_ms()));
-                    for action in actions {
-                        if dispatch(action, &link.outbound_tx, &events_tx).await {
+                    for action in engine.on_bytes(&raw, now_ms()) {
+                        if dispatch(action, &link, Some(ingress), &events_tx).await {
+                            return;
+                        }
+                    }
+                    for action in engine.tick(now_ms()) {
+                        if dispatch(action, &link, None, &events_tx).await {
                             return;
                         }
                     }
                 }
                 _ = announce.tick() => {
-                    if dispatch(engine.announce_action(now_ms()), &link.outbound_tx, &events_tx).await {
+                    if dispatch(engine.announce_action(now_ms()), &link, None, &events_tx).await {
                         return;
                     }
                 }
                 _ = tick.tick() => {
                     for action in engine.tick(now_ms()) {
-                        if dispatch(action, &link.outbound_tx, &events_tx).await {
+                        if dispatch(action, &link, None, &events_tx).await {
                             return;
                         }
                     }
@@ -247,26 +255,26 @@ pub async fn spawn(config: MeshConfig) -> Result<NodeHandle, NodeError> {
                         Command::SetNickname(nickname) => {
                             engine.set_nickname(nickname.clone());
                             // Re-announce under the new name.
-                            if dispatch(engine.announce_action(now_ms()), &link.outbound_tx, &events_tx).await {
+                            if dispatch(engine.announce_action(now_ms()), &link, None, &events_tx).await {
                                 return;
                             }
                         }
                         Command::SendPublic(content) => {
                             for action in engine.send_public(&content, now_ms()) {
-                                if dispatch(action, &link.outbound_tx, &events_tx).await {
+                                if dispatch(action, &link, None, &events_tx).await {
                                     return;
                                 }
                             }
                         }
                         Command::SendPrivate { peer, content } => {
                             for action in engine.send_private(peer, &content, now_ms()) {
-                                if dispatch(action, &link.outbound_tx, &events_tx).await {
+                                if dispatch(action, &link, None, &events_tx).await {
                                     return;
                                 }
                             }
                         }
                         Command::AnnounceNow => {
-                            if dispatch(engine.announce_action(now_ms()), &link.outbound_tx, &events_tx).await {
+                            if dispatch(engine.announce_action(now_ms()), &link, None, &events_tx).await {
                                 return;
                             }
                         }
