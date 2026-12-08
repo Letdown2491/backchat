@@ -315,6 +315,11 @@ impl ChatView {
             && let Space::Person(peer, _) = &self.space
         {
             let peer = *peer;
+            // Over the limit the counter is red and Send is disabled:
+            // Enter does nothing until the text is shortened.
+            if text.len() > MAX_DM_BYTES {
+                return;
+            }
             if self.store.update(cx, |store, _| store.send_dm_to(peer, &text)) {
                 self.input.update(cx, |input, _| input.reset());
             }
@@ -653,6 +658,9 @@ impl Render for ChatView {
         };
         self.input.update(cx, |input, _| input.set_placeholder(placeholder));
         let input_text = self.input.read(cx).content.to_string();
+        let is_dm = matches!(self.space, Space::Person(..));
+        let dm_over_limit =
+            is_dm && !input_text.starts_with('/') && input_text.len() > MAX_DM_BYTES;
 
         // Header: space identity + one status line of meta.
         let (title, meta, _meta_hue) = match &space {
@@ -1001,24 +1009,27 @@ impl Render for ChatView {
                                     .border_color(rgb(0x1d232c))
                                     .child(self.input.clone()),
                             )
-                            // A mesh DM carries at most MAX_DM_BYTES: count
-                            // down once it gets close, so the limit shows
-                            // before Enter instead of after.
-                            .when(
-                                matches!(space, Space::Person(..))
-                                    && !input_text.starts_with('/')
-                                    && input_text.len() > MAX_DM_BYTES - 55,
-                                |row| {
-                                    let over = input_text.len() > MAX_DM_BYTES;
-                                    row.child(
-                                        div()
-                                            .mb(px(12.))
-                                            .text_size(px(12.))
-                                            .text_color(rgb(if over { OVER_LIMIT } else { DIM }))
-                                            .child(format!("{}/{MAX_DM_BYTES}", input_text.len())),
+                            // Length counter. A mesh DM carries at most
+                            // MAX_DM_BYTES (bytes: plain text counts one per
+                            // character, an emoji up to four), so in a DM it
+                            // shows the limit and turns red past it.
+                            .when(!input_text.is_empty() && !input_text.starts_with('/'), |row| {
+                                let (label, color) = if is_dm {
+                                    (
+                                        format!("{}/{MAX_DM_BYTES}", input_text.len()),
+                                        if dm_over_limit { OVER_LIMIT } else { DIM },
                                     )
-                                },
-                            )
+                                } else {
+                                    (input_text.len().to_string(), DIM)
+                                };
+                                row.child(
+                                    div()
+                                        .mb(px(12.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(color))
+                                        .child(label),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("send")
@@ -1030,11 +1041,15 @@ impl Render for ChatView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(BG))
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.85))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.handle_input(cx);
-                                    }))
+                                    .when(dm_over_limit, |button| button.opacity(0.35))
+                                    .when(!dm_over_limit, |button| {
+                                        button
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.handle_input(cx);
+                                            }))
+                                    })
                                     .child("\u{25b8}"),
                             ),
                     ),
