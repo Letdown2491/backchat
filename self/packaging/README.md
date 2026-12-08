@@ -31,12 +31,15 @@ no-network sandbox is honored.
 ## Build, install, run (local test)
 
 ```
-flatpak run --command=flatpak-builder org.flatpak.Builder \
-  --user --install --force-clean self/tree \
-  self/packaging/io.github.Letdown2491.backchat.yml
+flatpak run --command=sh org.flatpak.Builder -c \
+  'export XDG_DATA_HOME="$HOME/.local/share"; exec flatpak-builder --user --install --force-clean self/tree self/packaging/io.github.Letdown2491.backchat.yml'
 
 flatpak run io.github.Letdown2491.backchat
 ```
+
+The `XDG_DATA_HOME` export matters. Inside the org.flatpak.Builder sandbox that variable points at the builder app's own data folder, so a plain `--user --install` puts Backchat in a per-user installation that your desktop never sees, and `flatpak run` keeps starting the old build. Pointing it back at `~/.local/share` installs into your real user installation.
+
+For debug logging, run `flatpak run --env=BACKCHAT_DEBUG=1 io.github.Letdown2491.backchat`.
 
 The app keeps its state under `~/.var/app/io.github.Letdown2491.backchat/`
 (flatpak's sandboxed HOME): the same `state/backchat` tree as a bare run,
