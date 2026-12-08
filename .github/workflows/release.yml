@@ -2,10 +2,11 @@
 # the bundles to the GitHub release, then publishes to Orchard (the Nostr
 # flatpak store, github.com/Letdown2491/orchard) with orchard-publish.
 #
-# One listing, both architectures, mirroring orchard's own self-publish:
-# each runner builds its own arch and signs its own asset (per-arch `d`
-# tag and registry tag), while the listing declaring coverage for both is
-# identical from either leg, so the relays dedupe it.
+# One listing and one release for both architectures, mirroring Orchard's
+# own self-publish: each architecture's leg pushes its image and exports
+# unsigned asset metadata (--upload-only), then a single job signs the
+# release referencing both assets, so the legs cannot overwrite each
+# other's release.
 #
 # Secrets:
 #   ORCHARD_NSEC            the publisher's Nostr key (never in the repo)
@@ -26,12 +27,11 @@ permissions:
 
 env:
   APP_ID: io.github.Letdown2491.backchat
-  # orchard's publish tool, pinned: tag + expected commit (a moved tag fails
-  # the build instead of building something else). TODO: bump to the tag that
-  # carries the screenshots feature (listings grow `screenshot` tags; older
-  # pins still publish, silently without them).
-  ORCHARD_TAG: v0.1.2
-  ORCHARD_COMMIT: 087940634e83b436f96591fec4a5cc193c704383
+  # Orchard's publish tool, pinned: tag + expected commit (a moved tag fails
+  # the build instead of building something else). Bump deliberately, after
+  # reading PUBLISHING.md's upgrade notes for the new version.
+  ORCHARD_TAG: v0.5.5
+  ORCHARD_COMMIT: 40358859d3847e4a5759a7c0848d19a727e2d37d
   REGISTRY: ghcr.io/letdown2491/backchat-flatpak
 
 jobs:
@@ -112,10 +112,10 @@ jobs:
           path: app-tree.tar.gz
           retention-days: 1
 
-  orchard:
+  orchard-upload:
     needs: flatpak
     strategy:
-      # one publish leg per arch, mirroring the build matrix. needs holds
+      # one upload leg per arch, mirroring the build matrix. needs holds
       # each leg for the whole build matrix: a failed arch publishes
       # nothing, which is the right shape for a release
       matrix:
@@ -142,15 +142,16 @@ jobs:
           git clone --quiet --depth 1 --branch "$ORCHARD_TAG" \
             https://github.com/Letdown2491/orchard /tmp/orchard
           test "$(git -C /tmp/orchard rev-parse HEAD)" = "$ORCHARD_COMMIT"
-          rustup toolchain install stable --profile minimal
-          # build from the clone's own directory: cargo reads
-          # .cargo/config.toml from the CWD chain, and the backchat
-          # checkout's config replaces crates-io with backchat's vendored
-          # sources, which do not carry orchard's deps
+          # build from the clone's own directory: rustup installs the
+          # toolchain its rust-toolchain.toml pins, and cargo reads
+          # .cargo/config.toml from the CWD chain, where the backchat
+          # checkout's config would replace crates-io with backchat's
+          # vendored sources, which do not carry orchard's deps
           cd /tmp/orchard
-          cargo +stable build --release --locked -p orchard-publish
-          sudo install -m755 target/release/orchard-publish \
-            /usr/local/bin/orchard-publish
+          rustup toolchain install
+          cargo build --release --locked -p orchard-publish
+          mkdir -p "$GITHUB_WORKSPACE/publisher"
+          cp target/release/orchard-publish "$GITHUB_WORKSPACE/publisher/"
 
       - name: Unpack the staged tree
         run: |
@@ -158,18 +159,68 @@ jobs:
           tar -xzf app-tree.tar.gz -C self/tree/app-tree
           ls self/tree/app-tree
 
-      - name: Publish to Orchard (live)
+      - name: Push the image and export the asset metadata
         env:
           ORCHARD_PUBLISH_VERSION: ${{ steps.ver.outputs.version }}
-          ORCHARD_NSEC: ${{ secrets.ORCHARD_NSEC }}
           ORCHARD_REGISTRY_USER: ${{ github.actor }}
           ORCHARD_REGISTRY_PASSWORD: ${{ github.token }}
         run: |
-          # --arch overrides the manifest's build arch for this leg; the
-          # asset's `d` tag and the registry tag carry it, and the
-          # runtime string is rewritten to match
+          # registry tag latest-<arch> (the manifest's [publish].tag plus
+          # the platform); the asset metadata records the hosted URLs
           cd self/packaging
-          orchard-publish "io.github.Letdown2491.backchat.publish.toml" \
-            --arch "${{ matrix.arch }}" \
-            --registry "$REGISTRY" --tag "latest-${{ matrix.arch }}" \
-            --out /tmp/orchard-out
+          "$GITHUB_WORKSPACE/publisher/orchard-publish" \
+            "io.github.Letdown2491.backchat.publish.toml" \
+            --upload-only --arch "${{ matrix.arch }}" \
+            --registry "$REGISTRY" --out "$GITHUB_WORKSPACE/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.arch }}
+          path: dist/*.asset.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'linux-x86_64'
+        with:
+          name: publisher
+          path: publisher/orchard-publish
+          if-no-files-found: error
+          retention-days: 1
+
+  orchard-publish:
+    needs: orchard-upload
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version from the tag
+        id: ver
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: publisher
+          path: publisher
+
+      - name: Sign the combined release (live)
+        env:
+          ORCHARD_PUBLISH_VERSION: ${{ steps.ver.outputs.version }}
+          ORCHARD_NSEC: ${{ secrets.ORCHARD_NSEC }}
+        run: |
+          # one release naming both assets, plus the listing. --legacy-oci
+          # adds the registry location Orchard 0.2.0 clients update from.
+          # No --prove: orchard.txt is committed and already names the key
+          chmod +x publisher/orchard-publish
+          cd self/packaging
+          "$GITHUB_WORKSPACE/publisher/orchard-publish" \
+            "io.github.Letdown2491.backchat.publish.toml" \
+            --asset "$GITHUB_WORKSPACE/dist/io.github.Letdown2491.backchat-linux-x86_64.asset.json" \
+            --asset "$GITHUB_WORKSPACE/dist/io.github.Letdown2491.backchat-linux-aarch64.asset.json" \
+            --legacy-oci

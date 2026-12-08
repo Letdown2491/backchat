@@ -58,13 +58,9 @@ one level deeper.
 
 ## Publishing to Orchard
 
-Automated: pushing a tag `v*` runs [.github/workflows/release.yml](../.github/workflows/release.yml),
-which builds the flatpak on the freedesktop 25.08 runtime, attaches the
-bundle to the GitHub release, unpacks it into an app tree, and publishes to
-Orchard with `orchard-publish` (built from Orchard's pinned v0.1.2): the app
-tree goes to `ghcr.io/letdown2491/backchat-flatpak` as an OCI image and three
-Nostr events are signed and sent (listing 32267, release 30063, asset 3063
-pinning the image digest). Secrets it needs:
+Automated: pushing a tag `v*` runs [.github/workflows/release.yml](../.github/workflows/release.yml). It builds the flatpak for x86_64 and aarch64 on the freedesktop 25.08 runtime and attaches both bundles to the GitHub release. Then each architecture pushes its app tree to `ghcr.io/letdown2491/backchat-flatpak` as an OCI image with `orchard-publish --upload-only` (built from Orchard's pinned v0.5.5), and a final job signs one release covering both, plus the listing, and sends them to the relays in the publish manifest. The listing's name, summary, screenshots and release notes come from `io.github.Letdown2491.backchat.publish.toml` and `description.md`: rewrite `notes` there for every release.
+
+Secrets it needs:
 
 - `ORCHARD_NSEC`: the publisher's Nostr key. Never in the repo.
 - ghcr pushes use the workflow's `GITHUB_TOKEN` (packages:write); the first

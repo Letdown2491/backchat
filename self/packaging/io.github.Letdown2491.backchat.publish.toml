@@ -1,7 +1,8 @@
 # Orchard (https://github.com/Letdown2491/orchard) listing for the Flatpak.
 #
-# Read by `orchard-publish`. The CI release workflow (.github/workflows/
-# release.yml) runs it on tags; self/packaging/README.md has the manual loop.
+# Read by `orchard-publish` (Orchard v0.5.5). The CI release workflow
+# (.github/workflows/release.yml) runs it on tags; self/packaging/README.md
+# has the manual loop.
 # ORCHARD_PUBLISH_VERSION (set from the tag) overrides [release] version.
 
 [app]
@@ -13,13 +14,11 @@ description-file = "description.md"
 # fails to render. Absolute URL: the store fetches it over HTTP, it cannot
 # read the publisher's disk.
 icon = "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/io.github.Letdown2491.backchat.png"
-# Screenshots (image URLs, one `screenshot` tag each on the listing) are
-# supported from Orchard v0.2.1 (prepared in the orchard repo, not yet
-# pushed); the pinned publisher silently drops the field until then.
-# screenshots = [
-#     "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/channel.png",
-#     "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/private-chat.png",
-# ]
+# Screenshots: absolute image URLs, best first; the store shows up to six.
+screenshots = [
+    "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/channel.png",
+    "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/private-chat.png",
+]
 categories = ["Network", "InstantMessaging"]
 license = "Unlicense"
 repository = "https://github.com/Letdown2491/backchat"
@@ -32,12 +31,20 @@ channel = "stable"
 arch = "linux-x86_64"
 # The listing declares coverage for both arches and is identical from
 # either publish leg (the relays dedupe it); each CI leg passes --arch
-# for its own build, which also rewrites the runtime's arch.
+# for its own build. The runtime comes from the app tree's metadata.
 platforms = ["linux-x86_64", "linux-aarch64"]
-# Keep in step with runtime-version in the flatpak manifest; the CI legs
-# rewrite the arch per build.
-runtime = "org.freedesktop.Platform/x86_64/25.08"
-notes = "Release notes: https://github.com/Letdown2491/backchat/releases"
+# What changed, as the store shows it. Rewrite for every release.
+notes = """
+Catches up with bitchat 2.2 and makes channels much easier to find.
+
+- Long messages work with phones, and signatures from every current bitchat version verify.
+- Find channels by typing a place name, save your favourites, and see how many people are in each.
+- A message box that wraps long text and shows how much room is left.
+- A tidier interface, with local times, grouped messages and clearer lists.
+- Fewer Bluetooth connection pop-ups, and the mesh no longer echoes or re-floods packets.
+
+Full notes: https://github.com/Letdown2491/backchat/releases/tag/v0.3.0
+"""
 
 [artifact]
 # Extracted from the release bundle before orchard-publish runs; gitignored.
