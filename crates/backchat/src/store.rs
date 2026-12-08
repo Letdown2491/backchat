@@ -66,29 +66,32 @@ const MAX_PEERS: usize = 4096;
 /// Cap on distinct DM conversations kept in memory.
 const MAX_DM_PEERS: usize = 128;
 
-/// One geohash's observed activity during a discovery scan. The
-/// sender map is per-sender last-event time so people counts can window
-/// to the phone's 5-minute presence semantics; the set is capped: past
-/// the cap, `people` undercounts rather than the table growing without
-/// bound.
+/// One geohash's observed activity during a discovery scan, counted by
+/// upstream's rule (GeohashActivityAggregator, bitchat-android 2.2.0):
+/// someone is in a channel if they sent a heartbeat or a message in the
+/// last 5 minutes, or wrote in it in the last hour. Per-sender maps are
+/// capped: past the cap, `people` undercounts rather than the table
+/// growing without bound.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ScanCell {
-    msgs: u32,
-    senders: HashMap<String, i64>,
+    /// pubkey -> newest event of any kind.
+    seen: HashMap<String, i64>,
+    /// pubkey -> newest chat message (non-empty kind 20000).
+    wrote: HashMap<String, i64>,
     last: i64,
 }
 
 /// Max tracked distinct senders per scanned cell.
 const SCAN_SENDERS_CAP: usize = 512;
-/// A scanned cell's people window: the phone counts a geohash participant
-/// active if their last chat or presence event is within 5 minutes.
-const SCAN_WINDOW_SECS: i64 = 300;
+/// Heartbeat or message within this long: in the channel.
+const SCAN_PRESENCE_SECS: i64 = 300;
+/// Wrote within this long: still counted as in the channel.
+const SCAN_CHAT_SECS: i64 = 3600;
 
 /// Public shape of a scan row for the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanEntry {
     pub geohash: String,
-    pub msgs: u32,
     pub people: usize,
     pub last: i64,
 }
@@ -426,7 +429,8 @@ impl ChatStore {
                 if Some(channel.as_str()) != self.geohash.as_deref() {
                     // Discovery scan: any signed traffic counts.
                     if self.scanning {
-                        self.note_scan(&channel, &event.pubkey, event.created_at);
+                        let chat = !event.content.trim().is_empty();
+                        self.note_scan(&channel, &event.pubkey, event.created_at, chat);
                     }
                     return;
                 }
@@ -451,7 +455,8 @@ impl ChatStore {
                     );
                 }
                 if self.scanning {
-                    self.note_scan(&channel, &event.pubkey, event.created_at);
+                    let chat = !event.content.trim().is_empty();
+                    self.note_scan(&channel, &event.pubkey, event.created_at, chat);
                 }
                 self.trim();
             }
@@ -461,13 +466,13 @@ impl ChatStore {
                 };
                 if Some(channel.as_str()) != self.geohash.as_deref() {
                     if self.scanning {
-                        self.note_scan(&channel, &event.pubkey, event.created_at);
+                        self.note_scan(&channel, &event.pubkey, event.created_at, false);
                     }
                     return;
                 }
                 self.note_peer(&event.pubkey, None, event.created_at);
                 if self.scanning {
-                    self.note_scan(&channel, &event.pubkey, event.created_at);
+                    self.note_scan(&channel, &event.pubkey, event.created_at, false);
                 }
             }
             _ => {}
@@ -907,25 +912,26 @@ impl ChatStore {
         &self.settings.channels
     }
 
-    fn note_scan(&mut self, gh: &str, pubkey: &str, created_at: i64) {
+    fn note_scan(&mut self, gh: &str, pubkey: &str, created_at: i64, chat: bool) {
+        let now = now_secs();
+        // A skewed clock must not pin anyone online.
+        let at = created_at.min(now);
+        if at < now - if chat { SCAN_CHAT_SECS } else { SCAN_PRESENCE_SECS } {
+            return;
+        }
         let cell = self.scan.entry(gh.to_string()).or_default();
-        cell.msgs += 1;
-        if cell.senders.len() >= SCAN_SENDERS_CAP {
-            // Keep the freshest half, drop the stale rest.
-            let mut stale: Vec<String> = cell
-                .senders
-                .iter()
-                .filter(|(_, seen)| **seen < created_at - SCAN_WINDOW_SECS)
-                .map(|(k, _)| k.clone())
-                .collect();
-            stale.sort_by_key(|k| cell.senders[k]);
-            let drop = stale.len().min(cell.senders.len() / 2);
-            for k in stale.into_iter().take(drop) {
-                cell.senders.remove(&k);
+        for (map, window) in [(&mut cell.seen, SCAN_PRESENCE_SECS), (&mut cell.wrote, SCAN_CHAT_SECS)] {
+            if map.len() >= SCAN_SENDERS_CAP {
+                map.retain(|_, seen| *seen >= now - window);
             }
         }
-        cell.senders.insert(pubkey.to_string(), created_at);
-        cell.last = cell.last.max(created_at);
+        let seen = cell.seen.entry(pubkey.to_string()).or_insert(at);
+        *seen = (*seen).max(at);
+        if chat {
+            let wrote = cell.wrote.entry(pubkey.to_string()).or_insert(at);
+            *wrote = (*wrote).max(at);
+        }
+        cell.last = cell.last.max(at);
         // Keep the table bounded on a busy network.
         if self.scan.len() > 200 {
             if let Some(oldest) = self
@@ -946,14 +952,20 @@ impl ChatStore {
         let mut rows: Vec<ScanEntry> = self
             .scan
             .iter()
-            .map(|(gh, c)| ScanEntry {
-                geohash: gh.clone(),
-                msgs: c.msgs,
-                people: c.senders.values().filter(|seen| now - **seen < SCAN_WINDOW_SECS).count(),
-                last: c.last,
+            .map(|(gh, c)| {
+                let present = |pk: &String| {
+                    c.seen.get(pk).is_some_and(|t| now - t < SCAN_PRESENCE_SECS)
+                        || c.wrote.get(pk).is_some_and(|t| now - t < SCAN_CHAT_SECS)
+                };
+                ScanEntry {
+                    geohash: gh.clone(),
+                    people: c.seen.keys().filter(|pk| present(pk)).count(),
+                    last: c.last,
+                }
             })
+            .filter(|r| r.people > 0)
             .collect();
-        rows.sort_by_key(|r| (std::cmp::Reverse(r.msgs), std::cmp::Reverse(r.last)));
+        rows.sort_by_key(|r| (std::cmp::Reverse(r.people), std::cmp::Reverse(r.last)));
         rows
     }
 
@@ -1390,8 +1402,8 @@ mod tests {
         let mut store = ChatStore::new([7u8; 32], Settings::default(), Vec::new(), relay_tx, None);
         store.begin_browse();
 
-        // A fresh sender and one whose only event is ten minutes old:
-        // both happened, only the fresh one is "here".
+        // Upstream's rule: a message in the last hour counts its writer,
+        // a heartbeat only for 5 minutes, and anything older not at all.
         store.on_relay_event(geohash::create_ephemeral_geohash_event(
             "fresh",
             "dr5rs",
@@ -1400,11 +1412,24 @@ mod tests {
             false,
         ));
         store.on_relay_event(geohash::create_ephemeral_geohash_event_at(
-            "old msg",
+            "ten minutes ago",
             "dr5rs",
             &Identity::generate(),
             None,
             false,
+            now_secs() - 600,
+        ));
+        store.on_relay_event(geohash::create_ephemeral_geohash_event_at(
+            "two hours ago",
+            "dr5rs",
+            &Identity::generate(),
+            None,
+            false,
+            now_secs() - 7200,
+        ));
+        store.on_relay_event(geohash::create_geohash_presence_event_at(
+            "dr5rs",
+            &Identity::generate(),
             now_secs() - 600,
         ));
         let row = store
@@ -1412,8 +1437,7 @@ mod tests {
             .into_iter()
             .find(|r| r.geohash == "dr5rs")
             .expect("scanned cell");
-        assert_eq!(row.msgs, 2);
-        assert_eq!(row.people, 1);
+        assert_eq!(row.people, 2);
     }
 
     #[test]
@@ -1491,7 +1515,7 @@ mod tests {
         }
         let rows = store.scan_rows();
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].geohash.as_str(), rows[0].msgs), ("9q8yy", 3));
+        assert_eq!((rows[0].geohash.as_str(), rows[0].people), ("9q8yy", 3));
         assert_eq!(rows[1].people, 2); // two distinct senders in dr5rs
 
         // Forged traffic never counts.

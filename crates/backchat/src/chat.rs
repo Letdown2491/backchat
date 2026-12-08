@@ -1611,11 +1611,11 @@ impl ChatView {
         if !ladder.is_empty() {
             kids.push(section_label("FROM YOUR LOCATION (EST.)"));
             for (gh, level, label) in &ladder {
-                // Phone parity: exact count once traffic is seen; "?" for
-                // high-precision cells where nobody announces presence.
+                // Upstream's count: heartbeat or message in 5 minutes, or
+                // wrote in the last hour.
                 let people = match counts.get(gh) {
-                    Some(n) if *n > 0 || gh.len() < 6 => format!("{n} people \u{b7} "),
-                    Some(_) => "? people \u{b7} ".into(),
+                    Some(n) => format!("{n} people \u{b7} "),
+                    None if scanning => "0 people \u{b7} ".into(),
                     None => String::new(),
                 };
                 let meta = if label.is_empty() {
@@ -1640,14 +1640,9 @@ impl ChatView {
         if !scan.is_empty() {
             kids.push(section_label("ACTIVE RIGHT NOW"));
             for r in &scan {
-                let people = if r.people == 0 && r.geohash.len() >= 6 {
-                    "?".to_string()
-                } else {
-                    r.people.to_string()
-                };
                 let meta = named(
                     &r.geohash,
-                    format!("{} msg \u{b7} {} people \u{b7} {} ago", r.msgs, people, rel_time(now - r.last)),
+                    format!("{} people \u{b7} active {} ago", r.people, rel_time(now - r.last)),
                 );
                 row(&mut kids, "scan", &r.geohash, meta, cx);
             }

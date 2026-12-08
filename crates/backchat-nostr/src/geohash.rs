@@ -110,9 +110,14 @@ pub fn create_mined_ephemeral_geohash_event(
 
 /// Kind-20001 presence heartbeat: empty content, `g` tag only, no nickname.
 pub fn create_geohash_presence_event(geohash: &str, sender: &Identity) -> NostrEvent {
+    create_geohash_presence_event_at(geohash, sender, now_secs())
+}
+
+/// [`create_geohash_presence_event`] with an explicit `created_at`.
+pub fn create_geohash_presence_event_at(geohash: &str, sender: &Identity, created_at: i64) -> NostrEvent {
     let event = NostrEvent::unsigned(
         sender.public_key_hex(),
-        now_secs(),
+        created_at,
         kinds::GEOHASH_PRESENCE,
         vec![vec!["g".into(), geohash.to_string()]],
         String::new(),
