@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## v0.3.1 (unreleased)
+## v0.3.1 (2026-12-08)
 
 Backchat now comes as a deb, rpm, AppImage and Alpine apk, and release builds get back two chat log fixes they were missing.
 
