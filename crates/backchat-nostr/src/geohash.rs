@@ -219,6 +219,58 @@ pub fn encode(lat: f64, lon: f64, precision: usize) -> String {
     out
 }
 
+/// True for a well-formed geohash cell: 1 to 12 base32 characters (the
+/// alphabet has no a, i, l or o). Case-insensitive.
+pub fn is_valid(geohash: &str) -> bool {
+    (1..=12).contains(&geohash.len())
+        && geohash
+            .bytes()
+            .all(|b| b"0123456789bcdefghjkmnpqrstuvwxyz".contains(&b.to_ascii_lowercase()))
+}
+
+/// The cell's bounds as `(lat_lo, lat_hi, lon_lo, lon_hi)`, or None for a
+/// malformed geohash. The inverse of [`encode`].
+pub fn decode_bounds(geohash: &str) -> Option<(f64, f64, f64, f64)> {
+    if !is_valid(geohash) {
+        return None;
+    }
+    let (mut lat_lo, mut lat_hi) = (-90.0f64, 90.0f64);
+    let (mut lon_lo, mut lon_hi) = (-180.0f64, 180.0f64);
+    let mut even = true;
+    for c in geohash.bytes() {
+        let value = b"0123456789bcdefghjkmnpqrstuvwxyz"
+            .iter()
+            .position(|&b| b == c.to_ascii_lowercase())?;
+        for shift in (0..5).rev() {
+            let bit = (value >> shift) & 1 == 1;
+            if even {
+                let mid = (lon_lo + lon_hi) / 2.0;
+                if bit { lon_lo = mid } else { lon_hi = mid }
+            } else {
+                let mid = (lat_lo + lat_hi) / 2.0;
+                if bit { lat_lo = mid } else { lat_hi = mid }
+            }
+            even = !even;
+        }
+    }
+    Some((lat_lo, lat_hi, lon_lo, lon_hi))
+}
+
+/// Rough width of a cell of this many characters, for display.
+pub fn cell_size_label(len: usize) -> &'static str {
+    match len {
+        0 | 1 => "about 5000 km across",
+        2 => "about 1250 km across",
+        3 => "about 160 km across",
+        4 => "about 40 km across",
+        5 => "about 5 km across",
+        6 => "about 1.2 km across",
+        7 => "about 150 m across",
+        8 => "about 40 m across",
+        _ => "a few metres across",
+    }
+}
+
 /// Human label for a cell's zoom level: upstream's
 /// `GeohashChannelLevel` mapping (`levelForLength` in
 /// LocationChannelsSheet.kt).
@@ -236,6 +288,19 @@ pub fn level_name(len: usize) -> &'static str {
 #[cfg(test)]
 mod encode_tests {
     use super::*;
+
+    #[test]
+    fn decode_bounds_contains_the_encoded_point() {
+        for (lat, lon) in [(40.7128, -74.0060), (-33.8688, 151.2093), (51.5074, -0.1278)] {
+            for len in 1..=9 {
+                let gh = encode(lat, lon, len);
+                let (lat_lo, lat_hi, lon_lo, lon_hi) = decode_bounds(&gh).unwrap();
+                assert!(lat_lo <= lat && lat <= lat_hi && lon_lo <= lon && lon <= lon_hi, "{gh}");
+            }
+        }
+        assert!(decode_bounds("dr5a").is_none(), "a is not in the alphabet");
+        assert!(is_valid("DR5RU") && !is_valid("") && !is_valid("tokyo"));
+    }
 
     #[test]
     fn matches_the_reference_vector() {

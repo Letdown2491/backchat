@@ -9,6 +9,7 @@ mod input;
 mod niri;
 mod notify;
 mod persistence;
+mod places;
 mod store;
 mod titlebar;
 

@@ -154,6 +154,9 @@ pub struct TextInput {
     scroll_line: usize,
     is_selecting: bool,
     ever_focused: bool,
+    /// Let Up and Down bubble to the parent instead of moving the cursor
+    /// (the channel browser uses them to pick a row).
+    pub pass_vertical: bool,
 }
 
 impl TextInput {
@@ -174,6 +177,7 @@ impl TextInput {
             scroll_line: 0,
             is_selecting: false,
             ever_focused: false,
+            pass_vertical: false,
         }
     }
 
@@ -202,11 +206,19 @@ impl TextInput {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pass_vertical {
+            cx.propagate();
+            return;
+        }
         let from = if self.selected_range.is_empty() { self.cursor_offset() } else { self.selected_range.start };
         self.move_to(self.vertical(from, -1), cx);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pass_vertical {
+            cx.propagate();
+            return;
+        }
         let from = if self.selected_range.is_empty() { self.cursor_offset() } else { self.selected_range.end };
         self.move_to(self.vertical(from, 1), cx);
     }

@@ -17,6 +17,7 @@ backchat-ble = { path = "../backchat-ble" }
 gpui.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 unicode-segmentation.workspace = true
+flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true

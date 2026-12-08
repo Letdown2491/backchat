@@ -6,7 +6,9 @@
 //! conversations (violet). The rail is the navigation: no back buttons,
 //! no hidden panes; people, presence, and unread are always visible.
 
-use crate::input::{Submit, TextInput};
+use crate::input::{Down, Submit, TextInput, Up};
+use crate::places;
+use backchat_nostr::geohash;
 use crate::store::{ChatLine, ChatStore, PersonRow, MAX_DM_BYTES};
 use backchat_ble::engine::MeshEvent;
 use backchat_nostr::relay::RelayEvent;
@@ -107,6 +109,15 @@ pub struct ChatView {
     /// Channel browser open (the `#` space's discovery view).
     browsing: bool,
     last_browsing: bool,
+    /// The browser's joinable rows in display order (last render), the
+    /// scroller child index of each, the row picked with the arrow keys,
+    /// the row Enter joins when none was picked, and the filter they were
+    /// computed for (a new filter drops the pick).
+    browse_targets: Vec<String>,
+    browse_target_kids: Vec<usize>,
+    browse_selected: Option<usize>,
+    browse_default: Option<usize>,
+    browse_filter: String,
     /// niri says the window is tiled (its xdg tiled states are a CSD
     /// hint only, so the IPC is the only voice that answers). The
     /// titlebar folds away while this or the compositor's own states
@@ -127,6 +138,9 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Load the place names off the UI thread before the browser or the
+        // header first asks for one.
+        std::thread::spawn(|| places::warm());
         let mut geo_rx = store.update(cx, |s, _| s.take_geo_rx());
         let mut geo_done = geo_rx.is_none();
         cx.spawn_in(window, async move |this, cx| {
@@ -313,6 +327,11 @@ impl ChatView {
             last_space: Space::Mesh,
             browsing: false,
             last_browsing: false,
+            browse_targets: Vec::new(),
+            browse_target_kids: Vec::new(),
+            browse_selected: None,
+            browse_default: None,
+            browse_filter: String::new(),
             niri_tiled,
             tokio,
         }
@@ -339,8 +358,32 @@ impl ChatView {
             cx.notify();
             return;
         }
+        // In the channel browser, the composer is the search box: Enter
+        // joins the picked row (or the best match for what was typed).
+        if self.browsing
+            && matches!(self.space, Space::Channel)
+            && (!text.starts_with('/') || text.starts_with("/join"))
+        {
+            let pick = self.browse_selected.or(self.browse_default);
+            if let Some(target) = pick.and_then(|i| self.browse_targets.get(i)).cloned() {
+                self.input.update(cx, |input, _| input.reset());
+                self.join_channel(&target, cx);
+                return;
+            }
+            let query = text.strip_prefix("/join").unwrap_or(&text).trim().to_string();
+            if query.is_empty() {
+                return;
+            }
+            self.input.update(cx, |input, _| input.reset());
+            self.join_query(&query, cx);
+            return;
+        }
         self.input.update(cx, |input, _| input.reset());
         if text.trim().is_empty() {
+            return;
+        }
+        if let Some(arg) = text.strip_prefix("/join ").map(str::trim).filter(|a| !a.is_empty()) {
+            self.join_query(&arg.to_string(), cx);
             return;
         }
 
@@ -353,7 +396,6 @@ impl ChatView {
                         self.browsing = true;
                         self.space = Space::Channel;
                     }
-                    (Some("join"), Some(arg)) => store.join(arg),
                     (Some("nick"), Some(arg)) => store.set_nickname(arg),
                     (Some("msg"), Some(rest)) => {
                         let mut parts = rest.splitn(2, ' ');
@@ -479,6 +521,58 @@ impl ChatView {
                 // Handled above, before the composer cleared.
                 Space::Person(..) => {}
             }
+        }
+        cx.notify();
+    }
+
+    /// Join a channel picked in the browser.
+    fn join_channel(&mut self, cell: &str, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, _| store.join(cell));
+        self.browsing = false;
+        self.space = Space::Channel;
+        self.browse_selected = None;
+        cx.notify();
+    }
+
+    /// `/join <text>`: a geohash joins as typed; otherwise the text is a
+    /// place name with an optional level word ("paris", "paris region",
+    /// "paris, texas city"), joined at the best match's cell.
+    fn join_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        let query = query.trim();
+        if geohash::is_valid(query) {
+            self.join_channel(&query.to_lowercase(), cx);
+            return;
+        }
+        let (name, len) = places::split_level(query);
+        match places::search(name, 1).first() {
+            Some(city) => {
+                let cell = city.cell(len);
+                self.join_channel(&cell, cx);
+                let label = city.label();
+                self.store.update(cx, |store, _| {
+                    store.log_channel(format!("#{cell} is the {} cell around {label}", geohash::level_name(len)))
+                });
+            }
+            // Not a geohash or a known place: join reports why.
+            None => self.join_channel(query, cx),
+        }
+    }
+
+    /// Arrow keys in the channel browser move the row pick.
+    fn browse_step(&mut self, step: isize, cx: &mut Context<Self>) {
+        if !self.browsing || self.browse_targets.is_empty() {
+            return;
+        }
+        let last = self.browse_targets.len() as isize - 1;
+        let from = self.browse_selected.or(self.browse_default).map(|i| i as isize);
+        let to = match from {
+            Some(i) => (i + step).clamp(0, last),
+            None if step > 0 => 0,
+            None => last,
+        } as usize;
+        self.browse_selected = Some(to);
+        if let Some(&kid) = self.browse_target_kids.get(to) {
+            self.browse_scroll.scroll_to_item(kid);
         }
         cx.notify();
     }
@@ -659,17 +753,26 @@ impl Render for ChatView {
             self.last_browsing = false;
         }
 
+        // The browser's rows (also records which rows Enter and the arrow
+        // keys can pick), built before the tree borrows self.
+        let browse_kids = if browsing { self.render_browse(cx) } else { Vec::new() };
+
         // Contextual composer hint.
         let placeholder: SharedString = match &space {
             Space::Mesh => "message everyone in range. /help lists commands".into(),
-            Space::Channel if browsing => "/join <geohash>: pick a row above or type one".into(),
+            Space::Channel if browsing => {
+                "type a place or a geohash, then Enter (\u{2191}\u{2193} pick a row)".into()
+            }
             Space::Channel => match &geohash {
                 Some(g) => format!("message #{g}").into(),
                 None => "/join <geohash> to start chatting".into(),
             },
             Space::Person(_, nick) => format!("private to {nick} · end-to-end encrypted").into(),
         };
-        self.input.update(cx, |input, _| input.set_placeholder(placeholder));
+        self.input.update(cx, |input, _| {
+            input.set_placeholder(placeholder);
+            input.pass_vertical = browsing;
+        });
         let input_text = self.input.read(cx).content.to_string();
         let message_limit = self.space.message_limit();
         let over_limit = !input_text.starts_with('/') && input_text.len() > message_limit;
@@ -699,7 +802,15 @@ impl Render for ChatView {
             Space::Channel => match &geohash {
                 Some(g) => (
                     format!("#{g}"),
-                    format!("{relays} relays \u{b7} {here} here"),
+                    {
+                        let teleported = self.store.read(cx).is_teleported(g);
+                        let mut meta = places::describe(g).map(|p| format!("{p} \u{b7} ")).unwrap_or_default();
+                        if teleported {
+                            meta.push_str("teleported \u{b7} ");
+                        }
+                        meta.push_str(&format!("{relays} relays \u{b7} {here} here"));
+                        meta
+                    },
                     RELAY,
                 ),
                 None => ("channel".to_string(), "not joined".to_string(), RELAY),
@@ -722,6 +833,8 @@ impl Render for ChatView {
             .text_color(rgb(TEXT))
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(|this, _: &Submit, _window, cx| this.handle_input(cx)))
+            .on_action(cx.listener(|this, _: &Up, _window, cx| this.browse_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &Down, _window, cx| this.browse_step(1, cx)))
             // ---- Rail -----------------------------------------------------
             .child(
                 div()
@@ -927,7 +1040,7 @@ impl Render for ChatView {
                             .flex()
                             .flex_col()
                             .py_3()
-                            .children(self.render_browse(cx))
+                            .children(browse_kids)
                             .into_any_element()
                     } else {
                         match self.empty_panel(&space, &lines, cx) {
@@ -1241,7 +1354,14 @@ fn status_line(text: impl Into<String>) -> AnyElement {
 /// One click-to-join row of the channel browser. `key` scopes the element
 /// id: a geohash can appear in more than one section (ladder, history,
 /// scan), and duplicate ids corrupt gpui's element state, dead clicks.
-fn browse_row(key: &str, gh: &str, meta: String, cx: &mut Context<ChatView>) -> AnyElement {
+fn browse_row(
+    key: &str,
+    gh: &str,
+    meta: String,
+    selected: bool,
+    saved: bool,
+    cx: &mut Context<ChatView>,
+) -> AnyElement {
     div()
         .id(SharedString::from(format!("join-{key}-{gh}")))
         .mx_3()
@@ -1253,14 +1373,13 @@ fn browse_row(key: &str, gh: &str, meta: String, cx: &mut Context<ChatView>) -> 
         .items_baseline()
         .gap_3()
         .cursor_pointer()
+        .when(selected, |r| r.bg(rgb(RAISED)))
         .hover(|r| r.bg(rgb(RAISED)))
         .on_click({
             let gh = gh.to_string();
             cx.listener(move |this, _: &ClickEvent, _, cx| {
                 eprintln!("[browse] join {gh}");
-                this.store.update(cx, |store, _| store.join(&gh));
-                this.browsing = false;
-                cx.notify();
+                this.join_channel(&gh, cx);
             })
         })
         .child(
@@ -1276,6 +1395,23 @@ fn browse_row(key: &str, gh: &str, meta: String, cx: &mut Context<ChatView>) -> 
                 .text_size(px(11.))
                 .text_color(rgb(DIM))
                 .child(meta),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("save-{key}-{gh}")))
+                .px_1()
+                .text_size(px(13.))
+                .text_color(rgb(if saved { RELAY } else { DIM }))
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .on_click({
+                    let gh = gh.to_string();
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.store.update(cx, |store, _| store.toggle_saved(&gh));
+                        cx.notify();
+                    })
+                })
+                .child(if saved { "\u{2605}" } else { "\u{2606}" }),
         )
         .into_any_element()
 }
@@ -1369,14 +1505,21 @@ impl ChatView {
     /// The channel browser: three sections (location ladder, your
     /// channels, live activity), every row click-to-join. Typing
     /// "/join dr5" live-filters the rows to cells starting with dr5.
-    fn render_browse(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_browse(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let now = crate::store::now_secs();
         let input = self.input.read(cx).content.to_string();
-        let filter = input
-            .strip_prefix("/join ")
-            .map(str::trim)
-            .filter(|f| !f.is_empty())
-            .map(str::to_lowercase);
+        // The composer is the search box: "/join x" or just "x".
+        let query = input
+            .strip_prefix("/join")
+            .unwrap_or(if input.starts_with('/') { "" } else { &input })
+            .trim()
+            .to_string();
+        if query != self.browse_filter {
+            self.browse_filter = query.clone();
+            self.browse_selected = None;
+        }
+        let filter = Some(query.to_lowercase()).filter(|q| !q.is_empty());
+        let typed_cell = filter.clone().filter(|f| geohash::is_valid(f));
         let keep = |gh: &str| -> bool {
             filter.as_deref().is_none_or(|f| gh.starts_with(f))
         };
@@ -1384,75 +1527,130 @@ impl ChatView {
         let (geo_loading, scanning) = self
             .store
             .update(cx, |store, _| (store.geo_loading(), store.scanning()));
-        let scan = self.store.read(cx).scan_rows();
+        let store = self.store.read(cx);
+        let scan = store.scan_rows();
         // People counts by cell, for the ladder rows and the mask rule.
         let counts: std::collections::HashMap<String, usize> =
             scan.iter().map(|r| (r.geohash.clone(), r.people)).collect();
-        let ladder = self.store.read(cx).ladder();
-        let history: Vec<(String, i64)> = self
-            .store
-            .read(cx)
+        let ladder = store.ladder();
+        let history: Vec<(String, i64)> = store
             .channel_history()
             .iter()
             .map(|m| (m.geohash.clone(), m.last_seen))
             .collect();
+        let saved_cells: Vec<String> = store.saved_channels().to_vec();
 
         let ladder: Vec<_> = ladder.into_iter().filter(|(gh, ..)| keep(gh)).collect();
         let history: Vec<_> = history.into_iter().filter(|(gh, _)| keep(gh)).collect();
+        let saved: Vec<_> = saved_cells.iter().filter(|gh| keep(gh)).cloned().collect();
         let scan: Vec<_> = scan.into_iter().filter(|r| keep(&r.geohash)).collect();
-        let nothing_matches =
-            ladder.is_empty() && history.is_empty() && scan.is_empty();
+        // Places by name, with the level word if one was typed.
+        let place_rows: Vec<(String, String)> = match &filter {
+            Some(f) => {
+                let (name, len) = places::split_level(f);
+                places::search(name, 6)
+                    .into_iter()
+                    .map(|city| {
+                        (city.cell(len), format!("{} \u{b7} {}", geohash::level_name(len), city.label()))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let nothing_matches = ladder.is_empty()
+            && history.is_empty()
+            && scan.is_empty()
+            && saved.is_empty()
+            && place_rows.is_empty()
+            && typed_cell.is_none();
 
+        // Rows are pushed through `row`, which records each one as a
+        // target (for Enter and the arrow keys) and marks the picked one.
+        let selected = self.browse_selected;
+        let mut targets: Vec<String> = Vec::new();
+        let mut target_kids: Vec<usize> = Vec::new();
         let mut kids: Vec<AnyElement> = Vec::new();
+        let mut row = |kids: &mut Vec<AnyElement>, key: &str, gh: &str, meta: String, cx: &mut Context<Self>| {
+            let ix = targets.len();
+            let is_saved = saved_cells.iter().any(|s| s == gh);
+            targets.push(gh.to_string());
+            target_kids.push(kids.len());
+            kids.push(browse_row(key, gh, meta, selected == Some(ix), is_saved, cx));
+        };
+        let named = |gh: &str, meta: String| -> String {
+            match places::describe(gh) {
+                Some(place) => format!("{meta} \u{b7} {place}"),
+                None => meta,
+            }
+        };
+
+        if let Some(cell) = &typed_cell {
+            kids.push(section_label("GEOHASH"));
+            let meta = named(
+                cell,
+                format!("{} \u{b7} {}", geohash::level_name(cell.len()), geohash::cell_size_label(cell.len())),
+            );
+            row(&mut kids, "typed", cell, meta, cx);
+        }
+
+        if !place_rows.is_empty() {
+            kids.push(section_label("PLACES"));
+            for (gh, meta) in &place_rows {
+                row(&mut kids, "place", gh, meta.clone(), cx);
+            }
+        }
+
+        if !saved.is_empty() {
+            kids.push(section_label("SAVED"));
+            for gh in &saved {
+                let meta = named(gh, geohash::level_name(gh.len()).to_string());
+                row(&mut kids, "saved", gh, meta, cx);
+            }
+        }
 
         if !ladder.is_empty() {
             kids.push(section_label("FROM YOUR LOCATION (EST.)"));
-            kids.extend(ladder.into_iter().map(|(gh, level, label)| {
+            for (gh, level, label) in &ladder {
                 // Phone parity: exact count once traffic is seen; "?" for
                 // high-precision cells where nobody announces presence.
-                let people = match counts.get(&gh) {
+                let people = match counts.get(gh) {
                     Some(n) if *n > 0 || gh.len() < 6 => format!("{n} people \u{b7} "),
                     Some(_) => "? people \u{b7} ".into(),
                     None => String::new(),
                 };
                 let meta = if label.is_empty() {
-                    format!("{people}{level}")
+                    named(gh, format!("{people}{level}"))
                 } else {
                     format!("{people}{level} \u{b7} {label}")
                 };
-                browse_row("loc", &gh, meta, cx)
-            }));
-        } else if geo_loading {
+                row(&mut kids, "loc", gh, meta, cx);
+            }
+        } else if geo_loading && filter.is_none() {
             kids.push(status_line("estimating your location\u{2026}"));
         }
 
         if !history.is_empty() {
             kids.push(section_label("YOUR CHANNELS"));
-            kids.extend(history.into_iter().map(|(gh, last)| {
-                browse_row("hist", &gh, format!("last visited {}", rel_time(now - last)), cx)
-            }));
+            for (gh, last) in &history {
+                let meta = named(gh, format!("last visited {}", rel_time(now - last)));
+                row(&mut kids, "hist", gh, meta, cx);
+            }
         }
 
         if !scan.is_empty() {
             kids.push(section_label("ACTIVE RIGHT NOW"));
-            kids.extend(scan.into_iter().map(|r| {
+            for r in &scan {
                 let people = if r.people == 0 && r.geohash.len() >= 6 {
                     "?".to_string()
                 } else {
                     r.people.to_string()
                 };
-                browse_row(
-                    "scan",
+                let meta = named(
                     &r.geohash,
-                    format!(
-                        "{} msg \u{b7} {} people \u{b7} {} ago",
-                        r.msgs,
-                        people,
-                        rel_time(now - r.last)
-                    ),
-                    cx,
-                )
-            }));
+                    format!("{} msg \u{b7} {} people \u{b7} {} ago", r.msgs, people, rel_time(now - r.last)),
+                );
+                row(&mut kids, "scan", &r.geohash, meta, cx);
+            }
         } else if scanning && filter.is_none() {
             kids.push(status_line("listening for active channels\u{2026}"));
         }
@@ -1460,15 +1658,21 @@ impl ChatView {
         if nothing_matches {
             if let Some(f) = &filter {
                 kids.push(status_line(format!(
-                    "no channels match {f}. press Enter to join it anyway"
+                    "no place or geohash matches {f:?}. geohashes use 0-9 and b-z, without a, i, l, o"
                 )));
             } else if !geo_loading {
-                kids.push(status_line(
-                    "nothing yet. or type /join <geohash> to go anywhere",
-                ));
+                kids.push(status_line("nothing yet. type a place or a geohash to go anywhere"));
             }
         }
 
+        // With something typed, Enter takes the first row unless the
+        // arrow keys picked another.
+        self.browse_default = (filter.is_some() && !targets.is_empty()).then_some(0);
+        if let Some(i) = self.browse_selected.filter(|i| *i >= targets.len()) {
+            self.browse_selected = targets.len().checked_sub(1).or(Some(i)).filter(|_| !targets.is_empty());
+        }
+        self.browse_targets = targets;
+        self.browse_target_kids = target_kids;
         kids
     }
 }

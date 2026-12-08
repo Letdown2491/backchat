@@ -58,6 +58,8 @@ A window opens: `◇ nearby` is everyone in bluetooth range; `# <geohash>`
 carries location-scoped channels over relays (joining picks the 5 relays
 nearest that cell from upstream's GPS relay directory, or browse cells
 with `/join`); clicking a person opens an end-to-end-encrypted DM.
+
+The channel browser (`#` or `/join`) finds channels by place name as well as by geohash: `/join tokyo` joins the city-sized cell around Tokyo, and a level word picks another size (`/join paris region`, `/join lyon neighborhood`). Every row shows the place it covers, and the star saves a channel to the top of the list. The names come from a table bundled with the app, so looking up a place never leaves your machine.
 `/nick <name>` sets your display name; `/dm <nick>`, `/fingerprint` and
 `/verify` handle private chats and fingerprint verification; `/help`
 lists commands. Mentions and DMs raise desktop notifications while the
@@ -65,9 +67,11 @@ window is unfocused. State lives in `~/.local/state/backchat/`,
 owner-only (0600): the device seed rotates every geohash identity,
 same unlinkability model as upstream.
 
-Tests: `./scripts/build.sh test` (97 tests, all offline; one network probe
+Tests: `./scripts/build.sh test` (128 tests, all offline; one network probe
 behind `--ignored`).
 
 ## License
 
 Public domain (Unlicense), matching upstream.
+
+Place names in the channel browser come from [GeoNames](https://www.geonames.org/) (cities with over 15,000 people, regions and countries), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). `scripts/build-places.py` rebuilds the bundled table, `crates/backchat/assets/places.tsv.z`, from the GeoNames dumps.

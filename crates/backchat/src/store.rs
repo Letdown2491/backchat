@@ -299,8 +299,10 @@ impl ChatStore {
     /// the subscription, announce presence.
     pub fn join(&mut self, geohash_str: &str) {
         let geohash_str = geohash_str.trim().to_lowercase();
-        if geohash_str.is_empty() || geohash_str.len() > 12 {
-            self.system_line("geohash must be 1 to 12 characters");
+        if !geohash::is_valid(&geohash_str) {
+            self.system_line(format!(
+                "{geohash_str:?} is not a geohash (1 to 12 of 0-9 and b-z, without a, i, l, o) or a known place"
+            ));
             return;
         }
         self.geohash = Some(geohash_str.clone());
@@ -313,6 +315,9 @@ impl ChatStore {
         self.log_channel(format!("joined #{geohash_str}. identity rotates per channel"));
         self.end_browse();
         self.note_channel_visit(&geohash_str);
+        // The location estimate decides whether our messages here carry
+        // the teleport tag.
+        self.start_geo_lookup();
 
         // Re-pick the relay set: this cell's nearest relays (exactly as
         // upstream selects them, so peers in the channel are reachable)
@@ -376,7 +381,7 @@ impl ChatStore {
             &geohash_str,
             persona,
             Some(&self.settings.nickname),
-            false,
+            self.is_teleported(&geohash_str),
         );
         let _ = self.relay_tx.send(RelayCommand::Publish(event));
         self.push_channel(ChatLine::Message {
@@ -867,6 +872,36 @@ impl ChatStore {
         self.settings.channels.truncate(8);
     }
 
+    /// Whether posting in `cell` is "teleported": bitchat's tag for a
+    /// channel you are not physically in, shown as a marker on the phones.
+    /// Our location is a GeoIP estimate, good to tens of kilometres, so a
+    /// cell is local when it agrees with the estimate down to 4 characters
+    /// (about 40 km). Without an estimate we can't claim to be local.
+    pub fn is_teleported(&self, cell: &str) -> bool {
+        let Some(fix) = &self.geo else { return true };
+        let here = geohash::encode(fix.lat, fix.lon, 4);
+        let depth = cell.len().min(4);
+        cell[..depth] != here[..depth]
+    }
+
+    pub fn is_saved(&self, cell: &str) -> bool {
+        self.settings.saved.iter().any(|s| s == cell)
+    }
+
+    /// Star or unstar a channel in the browser's "Saved" section.
+    pub fn toggle_saved(&mut self, cell: &str) {
+        if self.is_saved(cell) {
+            self.settings.saved.retain(|s| s != cell);
+        } else {
+            self.settings.saved.push(cell.to_string());
+        }
+        self.persist();
+    }
+
+    pub fn saved_channels(&self) -> &[String] {
+        &self.settings.saved
+    }
+
     /// History rows for the browser, newest first.
     pub fn channel_history(&self) -> &[ChannelMemo] {
         &self.settings.channels
@@ -1042,6 +1077,22 @@ mod tests {
         let mut store = ChatStore::new([7u8; 32], Settings::default(), Vec::new(), _tx, None);
         store.join("dr5rs");
         store
+    }
+
+    #[test]
+    fn teleport_follows_the_location_estimate() {
+        let mut store = store_with_channel();
+        assert!(store.is_teleported("dr5ru"), "no estimate: not provably local");
+        store.set_geo_fix(Some(GeoFix {
+            lat: 40.7128,
+            lon: -74.0060,
+            city: String::new(),
+            region: String::new(),
+            country: String::new(),
+        }));
+        assert!(!store.is_teleported("dr5ru"), "Manhattan, from New York");
+        assert!(!store.is_teleported("dr"), "a wide cell around us");
+        assert!(store.is_teleported("u09tv"), "Paris, from New York");
     }
 
     #[test]

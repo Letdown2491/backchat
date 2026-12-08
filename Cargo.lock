@@ -512,6 +512,7 @@ dependencies = [
  "backchat-ble",
  "backchat-core",
  "backchat-nostr",
+ "flate2",
  "gpui",
  "hex",
  "rand 0.9.5",
