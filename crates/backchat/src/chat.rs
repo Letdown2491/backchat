@@ -918,7 +918,7 @@ impl Render for ChatView {
                             .iter()
                             .map(|gh| {
                                 let current = Some(gh.as_str()) == geohash.as_deref();
-                                let selected = current && !browsing;
+                                let selected = current && !browsing && matches!(space, Space::Channel);
                                 space_row(
                                     &format!("ch-{gh}"),
                                     &format!("#{gh}"),
