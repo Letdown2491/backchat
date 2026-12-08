@@ -200,8 +200,17 @@ mod tests {
         assert_eq!(a.len(), 5);
         assert!(a.iter().all(|u| u.starts_with("wss://")));
 
-        // An NYC relay should rank first for a NYC geohash.
-        assert!(a[0].contains("nostr1.com") || a.iter().any(|u| u.contains("damus")), "got {a:?}");
+        // Nearest first, whatever the directory holds today.
+        let (lat, lon) = geohash_center("dr5rs").unwrap();
+        let km: Vec<f64> = a
+            .iter()
+            .map(|url| {
+                let host = url.trim_start_matches("wss://");
+                let e = entries.iter().find(|e| e.host == host).expect("listed");
+                haversine_km(lat, lon, e.lat, e.lon)
+            })
+            .collect();
+        assert!(km.windows(2).all(|w| w[0] <= w[1]), "got {a:?} at {km:?}");
     }
 
     #[test]
