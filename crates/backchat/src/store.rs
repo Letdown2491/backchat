@@ -831,11 +831,29 @@ impl ChatStore {
         }
         if self.scanning {
             // Each listed cell on the relays nearest it, as many as the
-            // phone samples it on, so their heartbeats are in view.
-            for cell in self.sample_cells() {
-                push(&cell, backchat_nostr::relay_geo::RELAYS_PER_CHANNEL);
+            // phone samples it on, so their heartbeats are in view; then a
+            // worldwide spread for "active right now", which can only count
+            // a channel from relays that carry it. Upstream's activity
+            // monitor (GeohashActivityMonitor) sweeps the same anchors, two
+            // relays each, within 36 connections.
+            const SWEEP_ANCHORS: [&str; 22] = [
+                "9q", "dr", "dn", "9g", "d5", "6g", "69", "gc", "u0", "u3", "uc", "sr", "sx",
+                "st", "s1", "kz", "tt", "te", "w2", "wx", "xn", "r3",
+            ];
+            let per_channel = backchat_nostr::relay_geo::RELAYS_PER_CHANNEL;
+            for (gh, _, _) in self.ladder() {
+                push(&gh, per_channel);
             }
-            out.truncate(24);
+            for cell in &self.settings.saved {
+                push(cell, per_channel);
+            }
+            for anchor in SWEEP_ANCHORS {
+                push(anchor, 2);
+            }
+            for memo in &self.settings.channels {
+                push(&memo.geohash, per_channel);
+            }
+            out.truncate(36);
         } else {
             for (gh, _, _) in self.ladder() {
                 push(&gh, 3);

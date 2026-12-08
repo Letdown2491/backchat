@@ -347,9 +347,28 @@ async fn relay_session(
                                             relay: url.clone(),
                                             event,
                                         });
+                                    } else if let Some(note) = relay_notice(&text) {
+                                        eprintln!("[relay] {url}: {note}");
                                     }
                                 }
-                                _ => break, // closed or errored
+                                // Keepalive pings (tungstenite answers them
+                                // itself) and pongs are not a reason to drop
+                                // the session: relays ping idle clients, and
+                                // breaking here reconnected us every time.
+                                Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_))) => {}
+                                Some(Ok(WsMessage::Binary(_))) => {}
+                                Some(Ok(WsMessage::Close(frame))) => {
+                                    eprintln!("[relay] closed by {url}: {frame:?}");
+                                    break;
+                                }
+                                Some(Err(e)) => {
+                                    eprintln!("[relay] read error from {url}: {e}");
+                                    break;
+                                }
+                                None => {
+                                    eprintln!("[relay] stream ended: {url}");
+                                    break;
+                                }
                             }
                         }
                         cmd = cmd_rx.recv() => {
@@ -411,6 +430,21 @@ async fn relay_session(
 }
 
 /// Parse a NIP-01 relay message; returns the event from ["EVENT", sub, ev].
+/// A relay's NOTICE or CLOSED message, for the debug log.
+fn relay_notice(text: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+    let arr = parsed.as_array()?;
+    match arr.first()?.as_str()? {
+        "NOTICE" => Some(format!("notice: {}", arr.get(1)?.as_str()?)),
+        "CLOSED" => Some(format!(
+            "closed subscription {}: {}",
+            arr.get(1)?.as_str()?,
+            arr.get(2).and_then(|m| m.as_str()).unwrap_or("")
+        )),
+        _ => None,
+    }
+}
+
 fn parse_event_message(text: &str) -> Option<NostrEvent> {
     let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
     let arr = parsed.as_array()?;
