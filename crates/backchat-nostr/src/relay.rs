@@ -45,6 +45,10 @@ pub enum RelayCommand {
     /// level so joining/leaving a channel never kills the scan and vice
     /// versa.
     Discover(bool),
+    /// Cells the channel browser lists (location, saved, recent): while
+    /// discovery is on, each is sampled by `#g` so its count does not
+    /// depend on what the relay-wide scan happens to return. Empty stops.
+    Sample(Vec<String>),
     /// Publish a signed event to every connected relay.
     Publish(NostrEvent),
     /// Tear down current sessions and connect to a new relay set (used
@@ -89,17 +93,42 @@ fn unique_sub_id() -> String {
 
 /// NIP-01 filter builder for geohash channels: ephemeral messages + presence
 /// tagged `#g`, with a lookback window.
-/// Relay-wide recent geohash traffic: public channel posts (20000) and
-/// presence pings (20001), any cell. Used by the channel browser's
-/// "active right now" section.
-pub fn discovery_subscription() -> Subscription {
-    Subscription::new(serde_json::json!({
-        "kinds": [20000, 20001],
-        "since": now_secs() - 3600,
-    }))
-    .with_id("backchat-discover")
+/// Relay-wide recent geohash traffic for the channel browser: public
+/// posts (20000) from the last hour and presence heartbeats (20001) from
+/// the last 5 minutes, the windows the people count uses (upstream's
+/// GeohashActivityMonitor asks the same). An explicit limit, because a
+/// relay otherwise applies its own small default.
+pub fn discovery_subscriptions() -> Vec<Subscription> {
+    vec![
+        Subscription::new(serde_json::json!({
+            "kinds": [20000],
+            "since": now_secs() - 3600,
+            "limit": 500,
+        }))
+        .with_id("backchat-discover-chat"),
+        Subscription::new(serde_json::json!({
+            "kinds": [20001],
+            "since": now_secs() - 300,
+            "limit": 500,
+        }))
+        .with_id("backchat-discover-presence"),
+    ]
 }
 
+/// Every event in the listed cells over the count's widest window (an
+/// hour), as upstream samples the cells its channel sheet shows.
+pub fn sample_subscription(cells: &[String]) -> Subscription {
+    Subscription::new(serde_json::json!({
+        "kinds": [20000, 20001],
+        "#g": cells,
+        "since": now_secs() - 3600,
+        "limit": 1000,
+    }))
+    .with_id("backchat-sample")
+}
+
+/// NIP-01 filter builder for geohash channels: ephemeral messages + presence
+/// tagged `#g`, with a lookback window.
 pub fn geohash_filter(geohash: &str, since_secs_ago: i64) -> serde_json::Value {
     let since = now_secs() - since_secs_ago;
     serde_json::json!({
@@ -146,8 +175,7 @@ async fn run_manager(
 ) {
     // One command channel per relay session; the loop below fans commands
     // out to all of them.
-    let mut sessions: Vec<(mpsc::UnboundedSender<RelayCommand>, tokio::task::JoinHandle<()>)> =
-        Vec::new();
+    let mut sessions: Vec<Session> = Vec::new();
     // The last relay set handed to SetRelays, to skip no-op rebuilds
     // (seeded with the startup set so the first identical request is a
     // no-op too).
@@ -161,10 +189,14 @@ async fn run_manager(
     // reconnect).
     let mut channel_subs: Vec<Subscription> = Vec::new();
     let mut discovery = false;
-    let merged = |channel_subs: &Vec<Subscription>, discovery: bool| -> Vec<Subscription> {
+    let mut samples: Vec<String> = Vec::new();
+    let merged = |channel_subs: &Vec<Subscription>, discovery: bool, samples: &Vec<String>| -> Vec<Subscription> {
         let mut all = channel_subs.clone();
         if discovery {
-            all.push(discovery_subscription());
+            all.extend(discovery_subscriptions());
+            if !samples.is_empty() {
+                all.push(sample_subscription(samples));
+            }
         }
         all
     };
@@ -172,61 +204,85 @@ async fn run_manager(
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             RelayCommand::SetRelays(urls) => {
-                // Skip the rebuild when nothing changed: every rebuild drops
-                // live sessions and replays the since-window on every relay.
+                // Skip the rebuild when nothing changed.
                 if urls == last_urls {
                     continue;
                 }
                 last_urls = urls.clone();
-                for (tx, handle) in sessions.drain(..) {
-                    let _ = tx.send(RelayCommand::Shutdown);
-                    handle.abort();
-                }
+                // Only relays that left the set close and only new ones
+                // connect: the rest keep their live sessions (and the
+                // joined channel's traffic) through the change.
+                sessions.retain(|session| {
+                    let keep = urls.contains(&session.url);
+                    if !keep {
+                        let _ = session.tx.send(RelayCommand::Shutdown);
+                        session.handle.abort();
+                    }
+                    keep
+                });
+                let subs = merged(&channel_subs, discovery, &samples);
                 for url in urls {
+                    if sessions.iter().any(|session| session.url == url) {
+                        continue;
+                    }
                     spawn_session(&mut sessions, url, evt_tx.clone());
-                }
-                // Fresh sessions start with an empty subscription set; hand
-                // them the current union so channel traffic and the
-                // discovery scan survive a rebuild (e.g. when the geo fix
-                // re-picks relays mid-session).
-                let subs = merged(&channel_subs, discovery);
-                for (tx, _) in &sessions {
-                    let _ = tx.send(RelayCommand::Subscribe(subs.clone()));
+                    // A fresh session starts with no subscriptions.
+                    if let Some(session) = sessions.last() {
+                        let _ = session.tx.send(RelayCommand::Subscribe(subs.clone()));
+                    }
                 }
             }
             RelayCommand::Subscribe(subs) => {
                 channel_subs = subs;
-                let subs = merged(&channel_subs, discovery);
-                for (tx, _) in &sessions {
-                    let _ = tx.send(RelayCommand::Subscribe(subs.clone()));
+                let subs = merged(&channel_subs, discovery, &samples);
+                for session in &sessions {
+                    let _ = session.tx.send(RelayCommand::Subscribe(subs.clone()));
                 }
             }
             RelayCommand::Discover(on) => {
                 discovery = on;
-                let subs = merged(&channel_subs, discovery);
-                for (tx, _) in &sessions {
-                    let _ = tx.send(RelayCommand::Subscribe(subs.clone()));
+                let subs = merged(&channel_subs, discovery, &samples);
+                for session in &sessions {
+                    let _ = session.tx.send(RelayCommand::Subscribe(subs.clone()));
+                }
+            }
+            RelayCommand::Sample(cells) => {
+                if cells == samples {
+                    continue;
+                }
+                samples = cells;
+                let subs = merged(&channel_subs, discovery, &samples);
+                for session in &sessions {
+                    let _ = session.tx.send(RelayCommand::Subscribe(subs.clone()));
                 }
             }
             other => {
-                for (tx, _) in &sessions {
-                    let _ = tx.send(other.clone());
+                for session in &sessions {
+                    let _ = session.tx.send(other.clone());
                 }
             }
         }
     }
 }
 
+/// One relay's session task and its command channel.
+struct Session {
+    url: String,
+    tx: mpsc::UnboundedSender<RelayCommand>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 fn spawn_session(
-    sessions: &mut Vec<(mpsc::UnboundedSender<RelayCommand>, tokio::task::JoinHandle<()>)>,
+    sessions: &mut Vec<Session>,
     relay: String,
     evt_tx: mpsc::UnboundedSender<RelayEvent>,
 ) {
     let (relay_cmd_tx, relay_cmd_rx) = mpsc::unbounded_channel::<RelayCommand>();
+    let url = relay.clone();
     let handle = tokio::spawn(async move {
         relay_session(relay, relay_cmd_rx, evt_tx).await;
     });
-    sessions.push((relay_cmd_tx, handle));
+    sessions.push(Session { url, tx: relay_cmd_tx, handle });
 }
 
 async fn relay_session(
@@ -289,6 +345,16 @@ async fn relay_session(
                             match cmd {
                                 Some(RelayCommand::Shutdown) => return,
                                 Some(RelayCommand::Subscribe(subs)) => {
+                                    // Close what the new set dropped (a
+                                    // REQ with a kept id replaces itself).
+                                    for old in &current_subs {
+                                        if !subs.iter().any(|sub| sub.id == old.id) {
+                                            let close = serde_json::json!(["CLOSE", old.id]);
+                                            if write.send(WsMessage::Text(close.to_string().into())).await.is_err() {
+                                                break 'session;
+                                            }
+                                        }
+                                    }
                                     current_subs = subs;
                                     for sub in &current_subs {
                                         let req = serde_json::json!(["REQ", sub.id, sub.filter]);
@@ -298,7 +364,8 @@ async fn relay_session(
                                     }
                                 }
                                 Some(RelayCommand::SetRelays(_))
-                                | Some(RelayCommand::Discover(_)) => {
+                                | Some(RelayCommand::Discover(_))
+                                | Some(RelayCommand::Sample(_)) => {
                                     // Managed by the manager, not sessions
                                     // (Discover is forwarded as Subscribe).
                                 }

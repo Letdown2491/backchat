@@ -747,6 +747,7 @@ impl ChatStore {
         if !self.scanning {
             self.scanning = true;
             let _ = self.relay_tx.send(RelayCommand::Discover(true));
+            self.resample();
         }
         self.start_geo_lookup();
     }
@@ -756,7 +757,34 @@ impl ChatStore {
         if self.scanning {
             self.scanning = false;
             let _ = self.relay_tx.send(RelayCommand::Discover(false));
+            let _ = self.relay_tx.send(RelayCommand::Sample(Vec::new()));
+            self.apply_relays();
         }
+    }
+
+    /// The cells the browser lists by name: the location ladder, saved
+    /// channels and recent ones. Their people counts come from sampling
+    /// each one directly, as the phone's channel sheet does.
+    fn sample_cells(&self) -> Vec<String> {
+        let mut cells: Vec<String> = Vec::new();
+        let ladder = self.ladder().into_iter().map(|(gh, _, _)| gh);
+        let saved = self.settings.saved.iter().cloned();
+        let recent = self.settings.channels.iter().map(|m| m.geohash.clone());
+        for cell in ladder.chain(saved).chain(recent) {
+            if !cells.contains(&cell) {
+                cells.push(cell);
+            }
+        }
+        cells
+    }
+
+    /// While browsing: sample the listed cells, on relays near them.
+    fn resample(&mut self) {
+        if !self.scanning {
+            return;
+        }
+        let _ = self.relay_tx.send(RelayCommand::Sample(self.sample_cells()));
+        self.apply_relays();
     }
 
     /// Kick the one-shot GeoIP fix (blocking fetch on a side thread).
@@ -777,7 +805,9 @@ impl ChatStore {
         self.geo = fix;
         // The ladder (and with it the useful relay set) just became known:
         // re-pick so the browser's counts see the nearby cells' relays.
-        if self.geohash.is_some() {
+        if self.scanning {
+            self.resample();
+        } else if self.geohash.is_some() {
             self.apply_relays();
         }
     }
@@ -799,10 +829,19 @@ impl ChatStore {
         if let Some(gh) = &self.geohash {
             push(gh, backchat_nostr::relay_geo::RELAYS_PER_CHANNEL);
         }
-        for (gh, _, _) in self.ladder() {
-            push(&gh, 3);
+        if self.scanning {
+            // Each listed cell on the relays nearest it, as many as the
+            // phone samples it on, so their heartbeats are in view.
+            for cell in self.sample_cells() {
+                push(&cell, backchat_nostr::relay_geo::RELAYS_PER_CHANNEL);
+            }
+            out.truncate(24);
+        } else {
+            for (gh, _, _) in self.ladder() {
+                push(&gh, 3);
+            }
+            out.truncate(12);
         }
-        out.truncate(12);
         out
     }
 
@@ -811,7 +850,11 @@ impl ChatStore {
         let relays = self.watch_relays();
         if !relays.is_empty() {
             let _ = self.relay_tx.send(RelayCommand::SetRelays(relays.clone()));
-            self.log_channel(format!("relays: {}", relays.join(", ")));
+            // The channel log shows the joined channel's own relays; the
+            // browser's sampling relays come and go with it.
+            if !self.scanning {
+                self.log_channel(format!("relays: {}", relays.join(", ")));
+            }
         }
     }
 
@@ -901,6 +944,7 @@ impl ChatStore {
             self.settings.saved.push(cell.to_string());
         }
         self.persist();
+        self.resample();
     }
 
     pub fn saved_channels(&self) -> &[String] {
@@ -1089,6 +1133,34 @@ mod tests {
         let mut store = ChatStore::new([7u8; 32], Settings::default(), Vec::new(), _tx, None);
         store.join("dr5rs");
         store
+    }
+
+    #[test]
+    fn the_browser_samples_the_cells_it_lists() {
+        let (relay_tx, mut relay_rx) = tokio::sync::mpsc::unbounded_channel::<RelayCommand>();
+        let mut store = ChatStore::new([7u8; 32], Settings::default(), Vec::new(), relay_tx, None);
+        store.join("dr5rs");
+        store.toggle_saved("u09tv");
+        while relay_rx.try_recv().is_ok() {}
+
+        store.begin_browse();
+        let mut sampled = Vec::new();
+        while let Ok(cmd) = relay_rx.try_recv() {
+            if let RelayCommand::Sample(cells) = cmd {
+                sampled = cells;
+            }
+        }
+        assert!(sampled.contains(&"u09tv".to_string()), "saved: {sampled:?}");
+        assert!(sampled.contains(&"dr5rs".to_string()), "recent: {sampled:?}");
+
+        store.end_browse();
+        let mut stopped = false;
+        while let Ok(cmd) = relay_rx.try_recv() {
+            if let RelayCommand::Sample(cells) = cmd {
+                stopped = cells.is_empty();
+            }
+        }
+        assert!(stopped);
     }
 
     #[test]
