@@ -91,8 +91,6 @@ fn unique_sub_id() -> String {
     format!("backchat-{}", SUB_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-/// NIP-01 filter builder for geohash channels: ephemeral messages + presence
-/// tagged `#g`, with a lookback window.
 /// Relay-wide recent geohash traffic for the channel browser: public
 /// posts (20000) from the last hour and presence heartbeats (20001) from
 /// the last 5 minutes, the windows the people count uses (upstream's
@@ -115,16 +113,29 @@ pub fn discovery_subscriptions() -> Vec<Subscription> {
     ]
 }
 
-/// Every event in the listed cells over the count's widest window (an
-/// hour), as upstream samples the cells its channel sheet shows.
-pub fn sample_subscription(cells: &[String]) -> Subscription {
-    Subscription::new(serde_json::json!({
-        "kinds": [20000, 20001],
-        "#g": cells,
-        "since": now_secs() - 3600,
-        "limit": 1000,
-    }))
-    .with_id("backchat-sample")
+/// The listed cells' traffic over exactly the windows the people count
+/// uses: heartbeats from the last 5 minutes and posts from the last hour.
+/// Relays answer at most a few hundred events per query (500 observed),
+/// and one busy cell's hour of heartbeats fills that, so asking for the
+/// hour of everything starved the other cells and kept mostly heartbeats
+/// too old to count.
+pub fn sample_subscriptions(cells: &[String]) -> Vec<Subscription> {
+    vec![
+        Subscription::new(serde_json::json!({
+            "kinds": [20001],
+            "#g": cells,
+            "since": now_secs() - 300,
+            "limit": 500,
+        }))
+        .with_id("backchat-sample-presence"),
+        Subscription::new(serde_json::json!({
+            "kinds": [20000],
+            "#g": cells,
+            "since": now_secs() - 3600,
+            "limit": 500,
+        }))
+        .with_id("backchat-sample-chat"),
+    ]
 }
 
 /// NIP-01 filter builder for geohash channels: ephemeral messages + presence
@@ -195,7 +206,7 @@ async fn run_manager(
         if discovery {
             all.extend(discovery_subscriptions());
             if !samples.is_empty() {
-                all.push(sample_subscription(samples));
+                all.extend(sample_subscriptions(samples));
             }
         }
         all

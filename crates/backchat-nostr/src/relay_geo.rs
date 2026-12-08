@@ -139,7 +139,8 @@ pub fn closest_relays(entries: &[Entry], geohash: &str, count: usize) -> Vec<Str
     let mut seen = BTreeSet::new();
     ranked
         .into_iter()
-        .filter(|(_, host)| seen.insert(host.to_string()))
+        // "host" and "host:443" are the same relay over wss.
+        .filter(|(_, host)| seen.insert(host.trim_end_matches(":443").to_string()))
         .take(count)
         .map(|(_, host)| format!("wss://{host}"))
         .collect()
