@@ -116,6 +116,9 @@ pub struct ChatView {
     browse_targets: Vec<String>,
     browse_target_kids: Vec<usize>,
     browse_selected: Option<usize>,
+    /// Saved channels in their last shown order, kept while a row is
+    /// picked with the arrow keys so rows don't move under the pick.
+    browse_saved_order: Vec<String>,
     browse_default: Option<usize>,
     browse_filter: String,
     /// niri says the window is tiled (its xdg tiled states are a CSD
@@ -330,6 +333,7 @@ impl ChatView {
             browse_targets: Vec::new(),
             browse_target_kids: Vec::new(),
             browse_selected: None,
+            browse_saved_order: Vec::new(),
             browse_default: None,
             browse_filter: String::new(),
             niri_tiled,
@@ -1542,7 +1546,19 @@ impl ChatView {
 
         let ladder: Vec<_> = ladder.into_iter().filter(|(gh, ..)| keep(gh)).collect();
         let history: Vec<_> = history.into_iter().filter(|(gh, _)| keep(gh)).collect();
-        let saved: Vec<_> = saved_cells.iter().filter(|gh| keep(gh)).cloned().collect();
+        // Saved: most people first, ties in the order saved. Re-sorted as
+        // counts arrive, but frozen while the arrow keys hold a pick.
+        let mut saved: Vec<String> = saved_cells.iter().filter(|gh| keep(gh)).cloned().collect();
+        let frozen = self.browse_selected.is_some()
+            && saved.len() == self.browse_saved_order.len()
+            && saved.iter().all(|gh| self.browse_saved_order.contains(gh));
+        if frozen {
+            saved = self.browse_saved_order.clone();
+        } else {
+            // A stable sort keeps the saved order among equal counts.
+            saved.sort_by_key(|gh| std::cmp::Reverse(counts.get(gh).copied().unwrap_or(0)));
+            self.browse_saved_order = saved.clone();
+        }
         let scan: Vec<_> = scan.into_iter().filter(|r| keep(&r.geohash)).collect();
         // Places by name, with the level word if one was typed.
         let place_rows: Vec<(String, String)> = match &filter {
@@ -1603,7 +1619,12 @@ impl ChatView {
         if !saved.is_empty() {
             kids.push(section_label("SAVED"));
             for gh in &saved {
-                let meta = named(gh, geohash::level_name(gh.len()).to_string());
+                let people = match counts.get(gh) {
+                    Some(n) => format!("{n} people \u{b7} "),
+                    None if scanning => "0 people \u{b7} ".into(),
+                    None => String::new(),
+                };
+                let meta = named(gh, format!("{people}{}", geohash::level_name(gh.len())));
                 row(&mut kids, "saved", gh, meta, cx);
             }
         }
