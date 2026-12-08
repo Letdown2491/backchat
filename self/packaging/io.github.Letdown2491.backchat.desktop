@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=backchat
+Name=Backchat
 GenericName=Bluetooth Mesh Chat
 Comment=Chat over a Bluetooth LE mesh with nearby peers and geohash channels
 Exec=backchat

@@ -5,7 +5,7 @@
 //! an input method) become spaces, since mesh messages are single-line.
 
 use gpui::{
-    actions, div, fill, hsla, prelude::*, relative, px, rgba, App, AvailableSpace, Bounds,
+    actions, div, fill, hsla, prelude::*, relative, px, rgb, rgba, App, AvailableSpace, Bounds,
     ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
@@ -157,6 +157,8 @@ pub struct TextInput {
     /// Let Up and Down bubble to the parent instead of moving the cursor
     /// (the channel browser uses them to pick a row).
     pub pass_vertical: bool,
+    /// Cursor and selection colour (the current space's hue).
+    pub accent: u32,
 }
 
 impl TextInput {
@@ -178,6 +180,7 @@ impl TextInput {
             is_selecting: false,
             ever_focused: false,
             pass_vertical: false,
+            accent: 0x6ea8fe,
         }
     }
 
@@ -749,6 +752,7 @@ impl Element for TextElement {
         let input = self.input.read(cx);
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        let accent = input.accent;
         let (text, runs, font_size) = input.display_runs(window);
         let line_height = window.line_height();
         let line = shape(window, text, font_size, &runs, Some(bounds.size.width));
@@ -766,8 +770,10 @@ impl Element for TextElement {
         layout.origin = bounds.origin - point(Pixels::ZERO, scroll_line as f32 * line_height);
 
         let (selection, cursor) = if selected_range.is_empty() {
-            let at = layout.position(cursor);
-            (Vec::new(), Some(fill(Bounds::new(at, size(px(2.), line_height)), gpui::blue())))
+            // A slim bar just left of the offset, so it never covers the
+            // first letter (or the placeholder's).
+            let at = layout.position(cursor) - point(px(1.5), Pixels::ZERO);
+            (Vec::new(), Some(fill(Bounds::new(at, size(px(1.5), line_height)), rgb(accent))))
         } else {
             let first = layout.line_of(selected_range.start);
             let last = layout.line_of(selected_range.end);
@@ -782,7 +788,7 @@ impl Element for TextElement {
                                 point(layout.origin.x + layout.x_in_line(start, line), top),
                                 point(layout.origin.x + layout.x_in_line(end, line), top + line_height),
                             ),
-                            rgba(0x3311ff30),
+                            rgba((accent << 8) | 0x48),
                         )
                     })
                 })
@@ -810,7 +816,13 @@ impl Element for TextElement {
         );
         let layout = prepaint.layout.take().expect("prepaint runs before paint");
         let focused = focus_handle.is_focused(window);
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // The mask reaches 2px left of the text so the cursor at offset 0
+        // (drawn just left of it) is not clipped.
+        let mask = Bounds::new(
+            bounds.origin - point(px(2.), Pixels::ZERO),
+            size(bounds.size.width + px(2.), bounds.size.height),
+        );
+        window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
             for selection in prepaint.selection.drain(..) {
                 window.paint_quad(selection);
             }

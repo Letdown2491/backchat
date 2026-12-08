@@ -101,7 +101,7 @@ fn main() {
                 window_decorations: Some(WindowDecorations::Client),
                 // the compositor reads this for the taskbar title
                 titlebar: Some(TitlebarOptions {
-                    title: Some("backchat".into()),
+                    title: Some("Backchat".into()),
                     ..Default::default()
                 }),
                 app_id: Some(app_id.clone().into()),

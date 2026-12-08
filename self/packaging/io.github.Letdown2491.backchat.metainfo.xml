@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>io.github.Letdown2491.backchat</id>
-  <name>backchat</name>
+  <name>Backchat</name>
   <summary>Bluetooth mesh chat with IRC vibes</summary>
   <developer_name>Letdown2491</developer_name>
   <metadata_license>CC0-1.0</metadata_license>
@@ -9,7 +9,7 @@
 
   <description>
     <p>
-      backchat is a Linux client for the bitchat protocol: serverless chat
+      Backchat is a Linux client for the bitchat protocol: serverless chat
       over a Bluetooth LE mesh. Messages hop peer to peer with a short time
       to live, so the room works with no internet at all; geohash channels
       and private messages ride Nostr relays when there is one.

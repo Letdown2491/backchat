@@ -5,7 +5,7 @@ Snapshot this document was written against: `545ab86e4` (tag `v2.2.0`), 2026-12-
 Whitepaper: `WHITEPAPER.md` v2.2.0 (December 2026)
 Android reference: permissionlesstech/bitchat-android `v2.2.0`
 
-backchat is a Rust/GPUI reimplementation targeting Linux, not a code fork.
+Backchat is a Rust/GPUI reimplementation targeting Linux, not a code fork.
 Upstream commits are never merged; the upstream remote exists only for
 diffing. When upstream changes, this file decides whether we care.
 
@@ -37,11 +37,11 @@ changes, to figure out *why*.
 
 ## Wire-behavior map
 
-Upstream path → what it defines → where it lands in backchat → fixtures.
+Upstream path → what it defines → where it lands in Backchat → fixtures.
 
 ### localPackages/BitFoundation - the wire-format core (highest value)
 
-| Upstream file | Defines | backchat module | Fixtures |
+| Upstream file | Defines | Backchat module | Fixtures |
 |---|---|---|---|
 | `BinaryProtocol.swift` | packet header v1 (14 B) / v2 (16 B), flag bits, big-endian fields, raw-DEFLATE compression bit + original-size preamble, v2 source route encoding; re-encoding a decoded packet reuses its received payload bytes (`WirePayloadEncoding`, 2.1.1+) | `core::packet` | `wire-format-test-vectors.json`, `BinaryProtocolWirePayloadTests` |
 | `BitchatPacket.swift` | packet struct; signing representation (TTL=0, no signature, no RSR flag, padded to the pre-2.0 signing buckets); verification also accepts the wire-padded preimage iOS 2.0.0/2.1.0 signed | `core::packet` | `SigningPreimageTests` (ported into `core/tests/wire_vectors.rs`) |
@@ -57,7 +57,7 @@ Upstream path → what it defines → where it lands in backchat → fixtures.
 
 ### bitchat/Protocols
 
-| Upstream file | Defines | backchat module | Fixtures |
+| Upstream file | Defines | Backchat module | Fixtures |
 |---|---|---|---|
 | `BitchatProtocol.swift` | `NoisePayloadType` table (first decrypted payload byte): 0x01 pm, 0x02 read receipt, 0x03 delivered, 0x06/0x07 group, 0x08 voice, 0x10/0x11 verify, 0x12 vouch, 0x20 privateFile (0x09 legacy alias: decode-only, never emit), 0x21 authenticatedPeerState; 2.2 adds 0x22 nostrRouteExchange (mesh to Nostr DM handoff, roadmap), 0x23 uwbHandshake, 0x24/0x25 wifiBulkOffer/Accept (never on Linux) | `core::noise_payload` | `wire-format-test-vectors.json` |
 | `Packets.swift` | Announcement TLVs (0x01 nickname, 0x02 noise key, 0x03 signing key, 0x04 ≤10 neighbors, 0x05 capabilities, 0x06 bridge geohash; unknown TLVs skipped), `AuthenticatedPeerStatePacket` v1 (strict: rejects non-canonical), `PrivateMessagePacket` TLVs (0x00 id, 0x01 content) | `core::tlv` | `PacketsTests` |
@@ -66,7 +66,7 @@ Upstream path → what it defines → where it lands in backchat → fixtures.
 
 ### bitchat/Noise
 
-| Upstream file | Defines | backchat module | Fixtures |
+| Upstream file | Defines | Backchat module | Fixtures |
 |---|---|---|---|
 | `NoiseProtocol.swift` | `Noise_XX_25519_ChaChaPoly_SHA256` handshake, prologue construction, key derivation details | `core::noise` (wraps `snow`) | `NoiseTestVectors.json` (already snow/cacophony format) |
 | `NoiseSession.swift`, `NoiseSessionState.swift`, `SecureNoiseSession.swift` | session semantics: rekey, replay windows, nonce handling | `core::noise::session` | `NoiseCoverageTests` |
@@ -76,7 +76,7 @@ Upstream path → what it defines → where it lands in backchat → fixtures.
 
 ### bitchat/Nostr - internet transport
 
-| Upstream file | Defines | backchat module | Fixtures |
+| Upstream file | Defines | Backchat module | Fixtures |
 |---|---|---|---|
 | `NostrEmbeddedBitChat.swift` | `bitchat1:` base64url embedding of whole `BitchatPacket`s (type noiseEncrypted, ttl 7); random unlinkable sender IDs for geohash DMs | `nostr::embedded` | - |
 | Nostr private envelope (see whitepaper §5.3; kind 13 seal → 14 inner → 1059 envelope, one-time outer key) | `v2:` + base64url(24 B nonce ‖ XChaCha20-Poly1305 ct ‖ 16 B tag); keys from secp256k1 ECDH + HKDF-SHA256 reusing "nip44-v2" info label (NOT NIP-44) | `nostr::envelope` | `XChaCha20Poly1305CompatTests`, `bitchatTests/Nostr/Fixtures` |
@@ -86,7 +86,7 @@ Upstream path → what it defines → where it lands in backchat → fixtures.
 
 ### bitchat/Noise - session layer (M2)
 
-| Upstream file | Defines | backchat module | Fixtures |
+| Upstream file | Defines | Backchat module | Fixtures |
 |---|---|---|---|
 | `Noise/NoiseProtocol.swift` | Hand-rolled XX: raw 32-B protocol name as `ck`/`h` seed, `mixPreMessageKeys()` → h=SHA256(name), sequential per-key handshake AEAD nonces, transport cipher split (send/recv) | `core::noise_session` | snow cross-checks (`tests/noise_session.rs`, `tests/snow_debug.rs`), `tests/noise_vectors.rs` |
 | `Noise/NoiseCipherState.swift` | Extracted-nonce transport frame `BE32(nonce) ‖ ct ‖ tag`, ChaCha nonce `00000000‖LE64(counter)`, 1024-bit sliding replay window, MAX_SEND_NONCE = u32::MAX−1 | `core::noise_session::{TransportCipher, ReplayWindow}` | same |
@@ -94,7 +94,7 @@ Upstream path → what it defines → where it lands in backchat → fixtures.
 
 ### BLE mesh engine + link (M2)
 
-| Upstream file | Defines | backchat module |
+| Upstream file | Defines | Backchat module |
 |---|---|---|
 | `Sync/PacketIdUtil.swift`, `Services/BLEPacketDeduplicator`-equivalent | dedup id = SHA-256(type‖sender‖ts BE‖payload), LRU 1000 / 5 min | `ble::dedup` |
 | `BLEFragmentAssemblyBuffer.swift`, `BLEFragmentHandler.swift` | fragment payload `[8B id][2B index][2B total][1B orig type][chunk]`, chunks of the FULL original packet binary, (sender,id) keyed assembly | `ble::fragment` |

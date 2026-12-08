@@ -228,6 +228,10 @@ async fn run_manager(
                     if !keep {
                         let _ = session.tx.send(RelayCommand::Shutdown);
                         session.handle.abort();
+                        // An aborted session never reports its own drop.
+                        if session.live.swap(false, Ordering::SeqCst) {
+                            let _ = evt_tx.send(RelayEvent::Status { delta: -1 });
+                        }
                     }
                     keep
                 });
@@ -279,6 +283,9 @@ async fn run_manager(
 /// One relay's session task and its command channel.
 struct Session {
     url: String,
+    /// Connected right now. Whoever ends the connection (the session, or
+    /// the manager aborting it) clears it and reports the -1, exactly once.
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: mpsc::UnboundedSender<RelayCommand>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -290,16 +297,19 @@ fn spawn_session(
 ) {
     let (relay_cmd_tx, relay_cmd_rx) = mpsc::unbounded_channel::<RelayCommand>();
     let url = relay.clone();
+    let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session_live = live.clone();
     let handle = tokio::spawn(async move {
-        relay_session(relay, relay_cmd_rx, evt_tx).await;
+        relay_session(relay, relay_cmd_rx, evt_tx, session_live).await;
     });
-    sessions.push(Session { url, tx: relay_cmd_tx, handle });
+    sessions.push(Session { url, live, tx: relay_cmd_tx, handle });
 }
 
 async fn relay_session(
     url: String,
     mut cmd_rx: mpsc::UnboundedReceiver<RelayCommand>,
     evt_tx: mpsc::UnboundedSender<RelayEvent>,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut backoff = std::time::Duration::from_secs(1);
     // Snapshot of the current subscription set, re-sent on every
@@ -325,6 +335,7 @@ async fn relay_session(
                 eprintln!("[relay] connected: {url}");
                 was_connected = true;
                 failures = 0;
+                live.store(true, Ordering::SeqCst);
                 let _ = evt_tx.send(RelayEvent::Status { delta: 1 });
                 backoff = std::time::Duration::from_secs(1);
                 let (mut write, mut read) = ws.split();
@@ -414,7 +425,9 @@ async fn relay_session(
             Err(e) => eprintln!("[relay] connect failed: {url}: {e}"),
         }
         if was_connected {
-            let _ = evt_tx.send(RelayEvent::Status { delta: -1 });
+            if live.swap(false, Ordering::SeqCst) {
+                let _ = evt_tx.send(RelayEvent::Status { delta: -1 });
+            }
             was_connected = false;
         }
         failures += 1;

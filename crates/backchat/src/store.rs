@@ -315,7 +315,7 @@ impl ChatStore {
         // and the discovery scan have no business here.
         self.channel.clear();
         self.scan.clear();
-        self.log_channel(format!("joined #{geohash_str}. identity rotates per channel"));
+        self.log_channel(format!("joined #{geohash_str} \u{b7} you have a separate identity in each channel"));
         self.end_browse();
         self.note_channel_visit(&geohash_str);
         // The location estimate decides whether our messages here carry
@@ -450,7 +450,7 @@ impl ChatStore {
                 if mention {
                     self.ping(
                         "mention".into(),
-                        format!("#{channel} \u{b7} backchat"),
+                        format!("#{channel} \u{b7} Backchat"),
                         format!("{sender}: {body}"),
                     );
                 }
@@ -512,7 +512,7 @@ impl ChatStore {
                 if mention {
                     self.ping(
                         "mention".into(),
-                        "mesh \u{b7} backchat".into(),
+                        "mesh \u{b7} Backchat".into(),
                         format!("{nickname}: {body}"),
                     );
                 }
@@ -542,7 +542,7 @@ impl ChatStore {
                     let body = preview(&content);
                     self.ping(
                         format!("dm-{}", hex::encode(sender_id)),
-                        format!("{nickname} \u{b7} backchat"),
+                        format!("{nickname} \u{b7} Backchat"),
                         body,
                     );
                 }
@@ -609,6 +609,7 @@ impl ChatStore {
     }
 
     /// Total unread DMs, for the header badge.
+    #[cfg(test)]
     pub fn total_unread(&self) -> usize {
         self.unread.values().sum()
     }
@@ -868,10 +869,9 @@ impl ChatStore {
         let relays = self.watch_relays();
         if !relays.is_empty() {
             let _ = self.relay_tx.send(RelayCommand::SetRelays(relays.clone()));
-            // The channel log shows the joined channel's own relays; the
-            // browser's sampling relays come and go with it.
-            if !self.scanning {
-                self.log_channel(format!("relays: {}", relays.join(", ")));
+            // Relay lists are for debugging, not conversation.
+            if std::env::var_os("BACKCHAT_DEBUG").is_some_and(|v| !v.is_empty()) {
+                eprintln!("[relay] watching {}: {}", relays.len(), relays.join(", "));
             }
         }
     }
@@ -1103,6 +1103,21 @@ impl ChatStore {
     /// counting: distinct pubkeys seen in the last 5 minutes via chat or
     /// presence events, plus ourselves (the phone records its own key on
     /// channel switch).
+    /// Who is in the joined channel (a heartbeat or message in the last
+    /// 5 minutes), most recently active first, by display name.
+    pub fn channel_people(&self, now: i64) -> Vec<String> {
+        let mut here: Vec<(&String, &Peer)> =
+            self.peers.iter().filter(|(_, p)| now - p.last_seen < 300).collect();
+        here.sort_by_key(|(_, p)| std::cmp::Reverse(p.last_seen));
+        here.into_iter()
+            .map(|(pubkey, p)| {
+                p.nickname
+                    .clone()
+                    .unwrap_or_else(|| format!("anon-{}", &pubkey[..8.min(pubkey.len())]))
+            })
+            .collect()
+    }
+
     pub fn peers_here(&self, now: i64) -> usize {
         let peers = self.peers.values().filter(|p| now - p.last_seen < 300).count();
         peers + usize::from(self.geohash.is_some())
@@ -1408,7 +1423,7 @@ mod tests {
         assert_eq!(store.pending_notifications.len(), 1);
         let ping = &store.pending_notifications[0];
         assert_eq!(ping.id, "dm-0909090909090909");
-        assert_eq!(ping.title, "phone \u{b7} backchat");
+        assert_eq!(ping.title, "phone \u{b7} Backchat");
         assert_eq!(ping.body, "first line");
 
         // A focused window queues nothing.
@@ -1437,7 +1452,7 @@ mod tests {
         assert_eq!(store.pending_notifications.len(), 1);
         let ping = &store.pending_notifications[0];
         assert_eq!(ping.id, "mention");
-        assert_eq!(ping.title, "#dr5rs \u{b7} backchat");
+        assert_eq!(ping.title, "#dr5rs \u{b7} Backchat");
         assert_eq!(ping.body, "peer_nick: hey MARTIN, look at this");
         store.pending_notifications.clear();
         let event = geohash::create_ephemeral_geohash_event(

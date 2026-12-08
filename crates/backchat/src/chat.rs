@@ -591,7 +591,7 @@ impl Focusable for ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = crate::store::now_secs();
-        let (people, mesh_peers, mesh_up, restarting, relays, here, geohash, unread) =
+        let (people, mesh_peers, mesh_up, restarting, relays, here, geohash, channel_people, active_channels) =
             self.store.update(cx, |store, _| {
                 (
                     store.people(now),
@@ -601,7 +601,8 @@ impl Render for ChatView {
                     store.connected_relays,
                     store.peers_here(now),
                     store.geohash.clone(),
-                    store.total_unread(),
+                    store.channel_people(now),
+                    store.scan_rows().len(),
                 )
             });
         let space = self.space.clone();
@@ -763,7 +764,7 @@ impl Render for ChatView {
 
         // Contextual composer hint.
         let placeholder: SharedString = match &space {
-            Space::Mesh => "message everyone in range. /help lists commands".into(),
+            Space::Mesh => "message everyone nearby \u{b7} /help lists commands".into(),
             Space::Channel if browsing => {
                 "type a place or a geohash, then Enter (\u{2191}\u{2193} pick a row)".into()
             }
@@ -771,11 +772,13 @@ impl Render for ChatView {
                 Some(g) => format!("message #{g}").into(),
                 None => "/join <geohash> to start chatting".into(),
             },
-            Space::Person(_, nick) => format!("private to {nick} · end-to-end encrypted").into(),
+            Space::Person(_, nick) => format!("message {nick}").into(),
         };
+        let accent = space.hue();
         self.input.update(cx, |input, _| {
             input.set_placeholder(placeholder);
             input.pass_vertical = browsing;
+            input.accent = accent;
         });
         let input_text = self.input.read(cx).content.to_string();
         let message_limit = self.space.message_limit();
@@ -796,10 +799,12 @@ impl Render for ChatView {
             ),
             Space::Channel if browsing => (
                 "channels".to_string(),
-                if relays > 0 {
-                    format!("discovery on \u{b7} {relays} relays")
-                } else {
+                if relays == 0 {
                     "connecting\u{2026}".to_string()
+                } else if active_channels == 0 {
+                    "finding active channels\u{2026}".to_string()
+                } else {
+                    format!("{active_channels} active channels")
                 },
                 RELAY,
             ),
@@ -812,7 +817,11 @@ impl Render for ChatView {
                         if teleported {
                             meta.push_str("teleported \u{b7} ");
                         }
-                        meta.push_str(&format!("{relays} relays \u{b7} {here} here"));
+                        meta.push_str(&if relays == 0 {
+                            "connecting\u{2026}".to_string()
+                        } else {
+                            format!("{here} here")
+                        });
                         meta
                     },
                     RELAY,
@@ -821,10 +830,7 @@ impl Render for ChatView {
             },
             Space::Person(_, nick) => (
                 nick.clone(),
-                format!(
-                    "private \u{b7} end-to-end encrypted \u{b7} {}",
-                    if dm_verified { "verified" } else { "not verified" }
-                ),
+                "private \u{b7} end-to-end encrypted".to_string(),
                 PRIVATE,
             ),
         };
@@ -833,6 +839,9 @@ impl Render for ChatView {
             .flex()
             .flex_row()
             .flex_1()
+            // Without this a tall browser list sizes the row to its content
+            // and pushes the composer off the bottom of the window.
+            .min_h_0()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .track_focus(&self.focus_handle(cx))
@@ -867,13 +876,15 @@ impl Render for ChatView {
                         "\u{25c7} mesh",
                         MESH,
                         space == Space::Mesh,
-                        Some(if restarting {
-                            "\u{25cb} restarting\u{2026}".to_string()
+                        // The count lives in the header and the rail's
+                        // people heading; here only trouble shows.
+                        if restarting {
+                            Some("restarting\u{2026}".to_string())
                         } else if !mesh_up {
-                            "off".to_string()
+                            Some("off".to_string())
                         } else {
-                            format!("{mesh_peers}")
-                        }),
+                            None
+                        },
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.space = Space::Mesh;
                             this.store.update(cx, |store, _| store.end_browse());
@@ -913,7 +924,7 @@ impl Render for ChatView {
                                     &format!("#{gh}"),
                                     RELAY,
                                     selected,
-                                    if current { Some(format!("{here}")) } else { None },
+                                    None,
                                     {
                                         let gh = gh.clone();
                                         cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -940,11 +951,7 @@ impl Render for ChatView {
                             let mut rows = rows;
                             rows.push(space_row(
                                     "discover",
-                                    &if chans.is_empty() {
-                                        "# join a channel".to_string()
-                                    } else {
-                                        "+ discover".to_string()
-                                    },
+                                    "+ join a channel",
                                     RELAY,
                                     browsing,
                                     None,
@@ -961,42 +968,65 @@ impl Render for ChatView {
                             rows
                         }
                     })
-                    // people
-                    .child(
-                        div()
-                            .px_4()
-                            .pt_4()
-                            .pb_2()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(DIM))
-                            .child(if unread > 0 {
-                                format!("PEOPLE \u{b7} {unread} unread")
-                            } else {
-                                format!("PEOPLE \u{b7} {mesh_peers} in range")
-                            }),
-                    )
-                    .children(people.iter().map(|row| person_row(row, &space, cx)))
-                    .when(people.is_empty(), |rail| {
-                        rail.child(
+                    // who's in the open channel, then who's nearby
+                    .when(matches!(space, Space::Channel) && !browsing && geohash.is_some(), |rail| {
+                        const SHOWN: usize = 12;
+                        let more = channel_people.len().saturating_sub(SHOWN);
+                        rail.child(rail_label(format!(
+                            "IN #{} \u{b7} {}",
+                            geohash.clone().unwrap_or_default(),
+                            here
+                        )))
+                        .children(channel_people.iter().take(SHOWN).map(|name| {
                             div()
-                                .px_4()
-                                .pt_1()
-                                .text_size(px(12.))
-                                .text_color(rgb(DIM))
-                                .child("No peers in range."),
-                        )
+                                .mx_2()
+                                .px_3()
+                                .py_1()
+                                .text_size(px(13.))
+                                .text_color(rgb(TEXT))
+                                .text_ellipsis()
+                                .child(name.clone())
+                        }))
+                        .when(more > 0, |rail| {
+                            rail.child(
+                                div()
+                                    .px_5()
+                                    .py_1()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(DIM))
+                                    .child(format!("and {more} more")),
+                            )
+                        })
                     })
+                    .child(rail_label(if mesh_peers == 0 {
+                        "NEARBY \u{b7} none in range".to_string()
+                    } else {
+                        format!("NEARBY \u{b7} {mesh_peers} in range")
+                    }))
+                    .children(people.iter().map(|row| person_row(row, &space, cx)))
                     .child(div().flex_1())
-                    // own identity at the rail's foot
+                    // own identity at the rail's foot: click to rename
                     .child(
                         div()
-                            .px_4()
-                            .text_size(px(11.))
+                            .id("own-nick")
+                            .mx_2()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .text_size(px(12.))
                             .text_color(rgb(DIM))
-                            .child(
-                                self.store.read(cx).nickname_or_id(),
-                            ),
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x161c24)).text_color(rgb(TEXT)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.input.update(cx, |input, _| input.set_text("/nick "));
+                                window.focus(&this.input.focus_handle(cx));
+                                cx.notify();
+                            }))
+                            .child(self.store.read(cx).nickname_or_id())
+                            .child(div().text_color(rgb(0x4a535f)).child("\u{b7} change name")),
                     ),
             )
             // ---- Main area -------------------------------------------------
@@ -1014,7 +1044,7 @@ impl Render for ChatView {
                             .flex_row()
                             .items_baseline()
                             .gap_3()
-                            .px_4()
+                            .px_5()
                             .py_3()
                             .border_b_1()
                             .border_color(rgb(0x1d232c))
@@ -1030,7 +1060,28 @@ impl Render for ChatView {
                                     .text_size(px(11.))
                                     .text_color(rgb(DIM))
                                     .child(meta),
-                            ),
+                            )
+                            // In a DM, the verification state is a button:
+                            // it shows the fingerprints to compare.
+                            .when(matches!(space, Space::Person(..)), |header| {
+                                header.child(
+                                    div()
+                                        .id("verify")
+                                        .text_size(px(11.))
+                                        .text_color(rgb(if dm_verified { 0x4ade80 } else { PRIVATE }))
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.input.update(cx, |input, _| input.set_text("/fingerprint"));
+                                            this.handle_input(cx);
+                                        }))
+                                        .child(if dm_verified {
+                                            "\u{2713} verified"
+                                        } else {
+                                            "not verified \u{b7} compare fingerprints"
+                                        }),
+                                )
+                            }),
                     )
                     // conversation (or channel browser): the log is a
                     // virtualized list; the browser is a plain scroller
@@ -1062,11 +1113,12 @@ impl Render for ChatView {
                                 // items in prepaint, so it contributes no
                                 // layout height of its own. As a flex child
                                 // with flex_1 it fills the log area.
+                                let show_names = !matches!(space, Space::Person(..));
                                 list(self.log_list.clone(), move |ix, window, _cx| {
                                     if std::env::var("BACKCHAT_LIST_DEBUG").is_ok() {
                                         eprintln!("[row] ix {} of {}", ix, lines.len());
                                     }
-                                    chat_row(&lines, ix, hue, window)
+                                    chat_row(&lines, ix, hue, show_names, window)
                                         .unwrap_or_else(|| div().into_any_element())
                                 })
                                 .flex_1()
@@ -1144,8 +1196,10 @@ impl Render for ChatView {
                                     // Length against this space's limit
                                     // (bytes: one per plain character, up
                                     // to four for an emoji); red past it.
+                                    // (In the browser the box is a search
+                                    // field: no counter.)
                                     .when(
-                                        !input_text.is_empty() && !input_text.starts_with('/'),
+                                        !browsing && !input_text.is_empty() && !input_text.starts_with('/'),
                                         |field| {
                                             field.child(
                                                 div()
@@ -1178,7 +1232,7 @@ impl Render for ChatView {
                                                 this.handle_input(cx);
                                             }))
                                     })
-                                    .child("\u{25b8}"),
+                                    .child(if browsing { "Join" } else { "\u{25b8}" }),
                             ),
                     ),
             );
@@ -1195,7 +1249,7 @@ impl Render for ChatView {
             .children(
                 (!(titlebar::window_is_tiled(window) || self.niri_tiled)).then(|| {
                     titlebar::bar(
-                        "backchat".into(),
+                        "Backchat".into(),
                         window.window_controls(),
                         titlebar::TitlebarIcons {
                             minimize: "icons/titlebar_minimize.svg".into(),
@@ -1214,6 +1268,41 @@ impl Render for ChatView {
             )
             .child(row)
     }
+}
+
+/// A rail section heading.
+fn rail_label(text: String) -> AnyElement {
+    div()
+        .px_5()
+        .pt_4()
+        .pb_1()
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(DIM))
+        .child(text)
+        .into_any_element()
+}
+
+/// A small text tooltip.
+struct TextTooltip(SharedString);
+
+impl Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(0x2a3340))
+            .text_size(px(11.))
+            .text_color(rgb(TEXT))
+            .child(self.0.clone())
+    }
+}
+
+fn tooltip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    move |_window, cx| cx.new(|_| TextTooltip(text.into())).into()
 }
 
 /// One rail row: a transport space with a live count.
@@ -1291,6 +1380,11 @@ fn person_row(
                 cx.notify();
             })
         })
+        .tooltip(tooltip(if row.online {
+            "in Bluetooth range \u{b7} click to message"
+        } else {
+            "out of range \u{b7} click to see your messages"
+        }))
         // presence dot
         .child(
             div()
@@ -1334,6 +1428,7 @@ fn person_row(
 fn section_label(text: &str) -> AnyElement {
     div()
         .px_5()
+        .mt_1()
         .pt_4()
         .pb_1()
         .text_size(px(10.))
@@ -1355,39 +1450,55 @@ fn status_line(text: impl Into<String>) -> AnyElement {
         .into_any_element()
 }
 
+/// What one browser row shows: the place on the left by the name, a
+/// short detail after it, and the people count on the right.
+struct BrowseRow {
+    place: Option<String>,
+    detail: String,
+    /// None: not counted (a place nobody is sampling); Some(0) is shown.
+    people: Option<usize>,
+}
+
 /// One click-to-join row of the channel browser. `key` scopes the element
 /// id: a geohash can appear in more than one section (ladder, history,
 /// scan), and duplicate ids corrupt gpui's element state, dead clicks.
 fn browse_row(
     key: &str,
     gh: &str,
-    meta: String,
+    info: BrowseRow,
     selected: bool,
     saved: bool,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
+    let group = SharedString::from(format!("row-{key}-{gh}"));
+    let left_meta = match (&info.place, info.detail.is_empty()) {
+        (Some(place), false) => format!("{place} \u{b7} {}", info.detail),
+        (Some(place), true) => place.clone(),
+        (None, _) => info.detail.clone(),
+    };
     div()
         .id(SharedString::from(format!("join-{key}-{gh}")))
-        .mx_3()
+        .group(group.clone())
+        .mx_2()
         .px_3()
-        .py_2()
+        .py_1p5()
         .rounded(px(8.))
         .flex()
         .flex_row()
         .items_baseline()
-        .gap_3()
+        .gap_2()
         .cursor_pointer()
         .when(selected, |r| r.bg(rgb(RAISED)))
         .hover(|r| r.bg(rgb(RAISED)))
         .on_click({
             let gh = gh.to_string();
             cx.listener(move |this, _: &ClickEvent, _, cx| {
-                eprintln!("[browse] join {gh}");
                 this.join_channel(&gh, cx);
             })
         })
         .child(
             div()
+                .flex_none()
                 .text_color(rgb(RELAY))
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1395,17 +1506,31 @@ fn browse_row(
         )
         .child(
             div()
-                .ml_auto()
-                .text_size(px(11.))
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
                 .text_color(rgb(DIM))
-                .child(meta),
+                .text_ellipsis()
+                .child(left_meta),
         )
+        .children(info.people.map(|n| {
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(rgb(if n > 0 { TEXT } else { 0x4a535f }))
+                .child(people_label(n))
+        }))
         .child(
             div()
                 .id(SharedString::from(format!("save-{key}-{gh}")))
+                .flex_none()
                 .px_1()
                 .text_size(px(13.))
                 .text_color(rgb(if saved { RELAY } else { DIM }))
+                // Unsaved stars appear with the row's hover or pick.
+                .when(!saved && !selected, |star| {
+                    star.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                })
                 .hover(|s| s.text_color(rgb(TEXT)))
                 .on_click({
                     let gh = gh.to_string();
@@ -1420,16 +1545,16 @@ fn browse_row(
         .into_any_element()
 }
 
-/// Compact relative age: "just now", "4m", "3h", "2d".
+/// Compact relative age: "just now", "4m ago", "3h ago", "2d ago".
 fn rel_time(secs: i64) -> String {
-    if secs < 45 {
+    if secs < 60 {
         "just now".to_string()
     } else if secs < 3600 {
-        format!("{}m", secs / 60)
+        format!("{}m ago", secs / 60)
     } else if secs < 86_400 {
-        format!("{}h", secs / 3600)
+        format!("{}h ago", secs / 3600)
     } else {
-        format!("{}d", secs / 86_400)
+        format!("{}d ago", secs / 86_400)
     }
 }
 
@@ -1561,14 +1686,12 @@ impl ChatView {
         }
         let scan: Vec<_> = scan.into_iter().filter(|r| keep(&r.geohash)).collect();
         // Places by name, with the level word if one was typed.
-        let place_rows: Vec<(String, String)> = match &filter {
+        let place_rows: Vec<(String, String, usize)> = match &filter {
             Some(f) => {
                 let (name, len) = places::split_level(f);
                 places::search(name, 6)
                     .into_iter()
-                    .map(|city| {
-                        (city.cell(len), format!("{} \u{b7} {}", geohash::level_name(len), city.label()))
-                    })
+                    .map(|city| (city.cell(len), city.label(), len))
                     .collect()
             }
             None => Vec::new(),
@@ -1586,65 +1709,63 @@ impl ChatView {
         let mut targets: Vec<String> = Vec::new();
         let mut target_kids: Vec<usize> = Vec::new();
         let mut kids: Vec<AnyElement> = Vec::new();
-        let mut row = |kids: &mut Vec<AnyElement>, key: &str, gh: &str, meta: String, cx: &mut Context<Self>| {
+        let mut row = |kids: &mut Vec<AnyElement>, key: &str, gh: &str, info: BrowseRow, cx: &mut Context<Self>| {
             let ix = targets.len();
             let is_saved = saved_cells.iter().any(|s| s == gh);
             targets.push(gh.to_string());
             target_kids.push(kids.len());
-            kids.push(browse_row(key, gh, meta, selected == Some(ix), is_saved, cx));
+            kids.push(browse_row(key, gh, info, selected == Some(ix), is_saved, cx));
         };
-        let named = |gh: &str, meta: String| -> String {
-            match places::describe(gh) {
-                Some(place) => format!("{meta} \u{b7} {place}"),
-                None => meta,
-            }
+        // Sampled cells (location, saved, recent) count from zero once the
+        // scan runs; other cells only show a count when traffic was seen.
+        let sampled = |gh: &str| -> Option<usize> {
+            counts.get(gh).copied().or(scanning.then_some(0))
         };
 
         if let Some(cell) = &typed_cell {
             kids.push(section_label("GEOHASH"));
-            let meta = named(
-                cell,
-                format!("{} \u{b7} {}", geohash::level_name(cell.len()), geohash::cell_size_label(cell.len())),
-            );
-            row(&mut kids, "typed", cell, meta, cx);
+            let info = BrowseRow {
+                place: places::describe(cell),
+                detail: format!(
+                    "{} \u{b7} {}",
+                    geohash::level_name(cell.len()),
+                    geohash::cell_size_label(cell.len())
+                ),
+                people: counts.get(cell).copied(),
+            };
+            row(&mut kids, "typed", cell, info, cx);
         }
 
         if !place_rows.is_empty() {
             kids.push(section_label("PLACES"));
-            for (gh, meta) in &place_rows {
-                row(&mut kids, "place", gh, meta.clone(), cx);
+            for (gh, place, len) in &place_rows {
+                let info = BrowseRow {
+                    place: Some(place.clone()),
+                    detail: geohash::level_name(*len).to_string(),
+                    people: counts.get(gh).copied(),
+                };
+                row(&mut kids, "place", gh, info, cx);
             }
         }
 
         if !saved.is_empty() {
             kids.push(section_label("SAVED"));
             for gh in &saved {
-                let people = match counts.get(gh) {
-                    Some(n) => format!("{n} people \u{b7} "),
-                    None if scanning => "0 people \u{b7} ".into(),
-                    None => String::new(),
+                let info = BrowseRow {
+                    place: places::describe(gh),
+                    detail: geohash::level_name(gh.len()).to_string(),
+                    people: sampled(gh),
                 };
-                let meta = named(gh, format!("{people}{}", geohash::level_name(gh.len())));
-                row(&mut kids, "saved", gh, meta, cx);
+                row(&mut kids, "saved", gh, info, cx);
             }
         }
 
         if !ladder.is_empty() {
             kids.push(section_label("FROM YOUR LOCATION (EST.)"));
             for (gh, level, label) in &ladder {
-                // Upstream's count: heartbeat or message in 5 minutes, or
-                // wrote in the last hour.
-                let people = match counts.get(gh) {
-                    Some(n) => format!("{n} people \u{b7} "),
-                    None if scanning => "0 people \u{b7} ".into(),
-                    None => String::new(),
-                };
-                let meta = if label.is_empty() {
-                    named(gh, format!("{people}{level}"))
-                } else {
-                    format!("{people}{level} \u{b7} {label}")
-                };
-                row(&mut kids, "loc", gh, meta, cx);
+                let place = if label.is_empty() { places::describe(gh) } else { Some(label.clone()) };
+                let info = BrowseRow { place, detail: level.to_string(), people: sampled(gh) };
+                row(&mut kids, "loc", gh, info, cx);
             }
         } else if geo_loading && filter.is_none() {
             kids.push(status_line("estimating your location\u{2026}"));
@@ -1653,19 +1774,26 @@ impl ChatView {
         if !history.is_empty() {
             kids.push(section_label("YOUR CHANNELS"));
             for (gh, last) in &history {
-                let meta = named(gh, format!("last visited {}", rel_time(now - last)));
-                row(&mut kids, "hist", gh, meta, cx);
+                let info = BrowseRow {
+                    place: places::describe(gh),
+                    detail: format!("visited {}", rel_time(now - last)),
+                    people: sampled(gh),
+                };
+                row(&mut kids, "hist", gh, info, cx);
             }
         }
 
         if !scan.is_empty() {
             kids.push(section_label("ACTIVE RIGHT NOW"));
             for r in &scan {
-                let meta = named(
-                    &r.geohash,
-                    format!("{} people \u{b7} active {} ago", r.people, rel_time(now - r.last)),
-                );
-                row(&mut kids, "scan", &r.geohash, meta, cx);
+                // Everything here is active; only say when it went quiet.
+                let age = now - r.last;
+                let info = BrowseRow {
+                    place: places::describe(&r.geohash),
+                    detail: if age >= 60 { format!("active {}", rel_time(age)) } else { String::new() },
+                    people: Some(r.people),
+                };
+                row(&mut kids, "scan", &r.geohash, info, cx);
             }
         } else if scanning && filter.is_none() {
             kids.push(status_line("listening for active channels\u{2026}"));
@@ -1709,9 +1837,30 @@ fn day_label(day: i64) -> String {
     format!("{} {} {}", MONTHS[(m - 1) as usize], d, era * 400 + yoe as i64 + if m <= 2 { 1 } else { 0 })
 }
 
+/// Seconds east of UTC at `unix_secs` in the local timezone (daylight
+/// saving included), from the C library's tz database.
+fn utc_offset(unix_secs: i64) -> i64 {
+    let t = unix_secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: localtime_r only reads `t` and writes the caller-owned `tm`.
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok { tm.tm_gmtoff as i64 } else { 0 }
+}
+
+/// Local calendar day number of a timestamp (for day separators).
+fn local_day(unix_secs: i64) -> i64 {
+    (unix_secs + utc_offset(unix_secs)).div_euclid(86_400)
+}
+
+/// Local wall-clock time, "18:26".
 fn format_time(unix_secs: i64) -> String {
-    let secs = unix_secs.rem_euclid(86_400);
+    let secs = (unix_secs + utc_offset(unix_secs)).rem_euclid(86_400);
     format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
+
+/// "1 person", "4 people".
+fn people_label(n: usize) -> String {
+    if n == 1 { "1 person".into() } else { format!("{n} people") }
 }
 
 #[cfg(test)]
@@ -1744,63 +1893,71 @@ fn format_fingerprint(fp: &str) -> String {
 
 /// One virtualized log row (and its day separator when the day changed): a
 /// pure function of the line slice and the space hue, so gpui's list can
-/// build rows lazily instead of every frame.
+/// build rows lazily instead of every frame. `show_names` is off in a DM,
+/// where the header already names the other person.
 fn chat_row(
     lines: &[ChatLine],
     ix: usize,
     hue: u32,
+    show_names: bool,
     window: &mut Window,
 ) -> Option<AnyElement> {
     let line = lines.get(ix)?;
+    let message_day = |l: &ChatLine| match l {
+        ChatLine::Message { timestamp, .. } if *timestamp > 0 => Some(local_day(*timestamp)),
+        _ => None,
+    };
+    let separator = |day: i64| {
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .pt_3()
+            .pb_2()
+            .child(div().text_size(px(10.)).text_color(rgb(DIM)).child(day_label(day)))
+    };
+    let mut row = div().w_full().flex().flex_col();
+    // The log opens with the first message's day, above any notices; later
+    // rows add a separator only when the day changes.
+    if ix == 0 {
+        if let Some(day) = lines.iter().find_map(message_day) {
+            row = row.child(separator(day));
+        }
+    } else if let Some(day) = message_day(line) {
+        let prev_day = lines[..ix].iter().rev().find_map(message_day);
+        if prev_day.is_some_and(|prev| prev != day) {
+            row = row.child(separator(day));
+        }
+    }
     match line {
         ChatLine::System { text } => Some(
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .py_0p5()
-                .child(
+            row.child(
+                div().w_full().flex().justify_center().px_5().py_0p5().child(
                     // min_w_0 lets this flex item shrink below its
-                    // unwrapped text width so long system lines (relay
-                    // lists) wrap instead of overflowing the pane.
+                    // unwrapped text width so long notices wrap instead of
+                    // overflowing the pane.
                     div()
                         .min_w_0()
                         .max_w_full()
                         .text_size(px(11.))
-                        .italic()
                         .text_color(rgb(DIM))
                         .child(text.clone()),
-                )
-                .into_any_element(),
+                ),
+            )
+            .into_any_element(),
         ),
         ChatLine::Message { sender, content, ours, timestamp } => {
-            let mut row = div().w_full().flex().flex_col();
-            if *timestamp > 0 {
-                let day = timestamp / 86_400;
-                let prev_day = lines[..ix].iter().rev().find_map(|l| match l {
-                    ChatLine::Message { timestamp, .. } if *timestamp > 0 => {
-                        Some(timestamp / 86_400)
-                    }
-                    _ => None,
-                });
-                if prev_day != Some(day) {
-                    row = row.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_center()
-                            .py_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .max_w_full()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(DIM))
-                                    .child(day_label(day)),
-                            ),
-                    );
-                }
-            }
+            // A message continues a group when the same person sent the
+            // previous one within five minutes on the same day: it drops
+            // the name and time line and sits closer.
+            let grouped = ix > 0
+                && matches!(
+                    &lines[ix - 1],
+                    ChatLine::Message { sender: s, ours: o, timestamp: t, .. }
+                        if s == sender && o == ours && *timestamp > 0 && *t > 0
+                            && (timestamp - t).abs() < 300
+                            && local_day(*t) == local_day(*timestamp)
+                );
             let mut body = div().text_size(px(14.)).child(content.clone());
             // Give multi-line bodies a definite height. gpui's taffy sizes
             // list rows from the text's max-content (unwrapped) height and
@@ -1823,80 +1980,50 @@ fn chat_row(
                     body = body.h((lines_n as f32) * line_height);
                 }
             }
-            if *ours {
-                row = row.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_end()
-                        .px_5()
-                        .py_0p5()
-                        .child(
+            let time = (*timestamp > 0).then(|| {
+                div().text_size(px(10.)).text_color(rgb(DIM)).child(format_time(*timestamp))
+            });
+            let header = (!grouped).then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_2()
+                    .when(*ours, |h| h.justify_end())
+                    .when(show_names && !*ours, |h| {
+                        h.child(
                             div()
-                                .max_w(px(420.))
-                                .min_w_0()
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(12.))
-                                .bg(rgb(RAISED))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(rgb(hue))
-                                                .child("you"),
-                                        )
-                                        .child(body),
-                                ),
-                        ),
-                );
-            } else {
-                row = row.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_start()
-                        .px_5()
-                        .py_0p5()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .max_w(px(420.))
-                                .min_w_0()
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(12.))
-                                .bg(rgb(SURFACE))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_baseline()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(hue))
-                                                .child(sender.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(rgb(DIM))
-                                                .child(format_time(*timestamp)),
-                                        ),
-                                )
-                                .child(body),
-                        ),
-                );
-            }
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(hue))
+                                .child(sender.clone()),
+                        )
+                    })
+                    .children(time)
+            });
+            let bubble = div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .max_w(px(420.))
+                .min_w_0()
+                .px_3()
+                .py_1p5()
+                .rounded(px(12.))
+                .bg(rgb(if *ours { RAISED } else { SURFACE }))
+                .children(header)
+                .child(body);
+            row = row.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .when(*ours, |r| r.justify_end())
+                    .when(!*ours, |r| r.justify_start())
+                    .px_5()
+                    .when(grouped, |r| r.pt(px(2.)))
+                    .when(!grouped, |r| r.pt_1p5())
+                    .child(bubble),
+            );
             Some(row.into_any_element())
         }
     }
