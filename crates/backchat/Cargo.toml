@@ -1,6 +1,6 @@
 [package]
 name = "backchat"
-description = "backchat desktop client: geohash channels over Nostr, GPUI shell."
+description = "Bluetooth mesh chat for Linux, compatible with bitchat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,56 @@ repository.workspace = true
 [[bin]]
 name = "backchat"
 path = "src/main.rs"
+
+
+# Native packages (release.yml's native job). cargo-deb reads ONLY
+# [package.metadata.deb]: a differently named table is silently ignored.
+[package.metadata.deb]
+maintainer = "Letdown2491 <https://github.com/Letdown2491>"
+license-file = ["../../LICENSE", "0"]
+# $auto: the linked libraries (libdbus, xcb, xkbcommon) from the binary.
+# Vulkan and Wayland are dlopen'd, so they are named; BlueZ runs the mesh
+# but channels work without it.
+depends = "$auto, libvulkan1, libwayland-client0"
+recommends = "bluez, mesa-vulkan-drivers"
+extended-description = """\
+Backchat is a Linux client for bitchat: Bluetooth mesh chat that works \
+with no internet, no account and no server. It talks to the bitchat iOS \
+and Android apps directly, sends end-to-end encrypted private messages, \
+and joins location channels anywhere in the world over Nostr."""
+section = "net"
+assets = [
+    ["target/release/backchat", "usr/bin/", "755"],
+    ["../../self/packaging/io.github.Letdown2491.backchat.desktop", "usr/share/applications/", "644"],
+    ["../../self/packaging/io.github.Letdown2491.backchat.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../self/packaging/io.github.Letdown2491.backchat.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../self/packaging/io.github.Letdown2491.backchat.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+]
+
+[package.metadata.generate-rpm]
+maintainer = "Letdown2491 <https://github.com/Letdown2491>"
+license = "Unlicense"
+summary = "Bluetooth mesh chat, compatible with bitchat"
+group = "Applications/Internet"
+post_install_script = """
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database >/dev/null 2>&1 || true; fi
+"""
+assets = [
+    { source = "target/release/backchat", dest = "/usr/bin/backchat", mode = "755" },
+    { source = "self/packaging/io.github.Letdown2491.backchat.desktop", dest = "/usr/share/applications/io.github.Letdown2491.backchat.desktop", mode = "644" },
+    { source = "self/packaging/io.github.Letdown2491.backchat.metainfo.xml", dest = "/usr/share/metainfo/io.github.Letdown2491.backchat.metainfo.xml", mode = "644" },
+    { source = "self/packaging/io.github.Letdown2491.backchat.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.Letdown2491.backchat.svg", mode = "644" },
+    { source = "self/packaging/io.github.Letdown2491.backchat.png", dest = "/usr/share/icons/hicolor/512x512/apps/io.github.Letdown2491.backchat.png", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/backchat/LICENSE", mode = "644", doc = true },
+]
+# RPM's auto-requires pick up the linked libraries; the dlopen'd ones
+# are named here.
+[package.metadata.generate-rpm.requires]
+vulkan-loader = "*"
+libwayland-client = "*"
+[package.metadata.generate-rpm.recommends]
+bluez = "*"
+mesa-vulkan-drivers = "*"
 
 [dependencies]
 backchat-core = { path = "../backchat-core" }

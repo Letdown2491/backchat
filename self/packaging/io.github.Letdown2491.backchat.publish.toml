@@ -35,15 +35,11 @@ arch = "linux-x86_64"
 platforms = ["linux-x86_64", "linux-aarch64"]
 # What changed, as the store shows it. Rewrite for every release.
 notes = """
-Catches up with bitchat 2.2 and makes channels much easier to find.
+Fixes the chat log in store builds: long messages no longer draw over each other, and a long conversation scrolls to the end.
 
-- Long messages work with phones, and signatures from every current bitchat version verify.
-- Find channels by typing a place name, save your favourites, and see how many people are in each.
-- A message box that wraps long text and shows how much room is left.
-- A tidier interface, with local times, grouped messages and clearer lists.
-- Fewer Bluetooth connection pop-ups, and the mesh no longer echoes or re-floods packets.
+Backchat is now also available as a deb, rpm, AppImage and Alpine apk from the GitHub release page.
 
-Full notes: https://github.com/Letdown2491/backchat/releases/tag/v0.3.0
+Full notes: https://github.com/Letdown2491/backchat/releases/tag/v0.3.1
 """
 
 [artifact]

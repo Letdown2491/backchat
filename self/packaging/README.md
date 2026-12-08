@@ -56,6 +56,19 @@ one level deeper.
   fallback), `--device=dri` for GPU rendering.
 - `--share=network`: nostr relays for geohash channels and sync.
 
+## Native packages (deb, rpm, AppImage, apk)
+
+The release workflow's `native` job builds one x86_64 binary on Ubuntu 24.04 and packages it three ways: a deb with `cargo-deb` and an rpm with `cargo-generate-rpm` (both configured in `crates/backchat/Cargo.toml`), and an AppImage with `build-appimage.sh`, which bundles the libraries the host may lack and leaves glibc, the graphics stack and fonts to the host. The `apk` job builds the Alpine package for musl with `build-apk.sh` and `apk/APKBUILD`. All of them were ported from satori-desktop. Run either script locally the same way CI does:
+
+```
+podman run --rm -v "$PWD:/srv:Z" -w /srv docker.io/library/ubuntu:24.04 \
+  bash self/packaging/build-appimage.sh 0.3.1        # needs target/release/backchat built on Ubuntu 24.04
+podman run --rm -v "$PWD:/srv:Z" -w /srv docker.io/library/alpine:3.22 \
+  sh self/packaging/build-apk.sh 0.3.1               # packages the tracked files of the checkout
+```
+
+The apk is signed with the `APK_SIGN_PRIVATE_KEY` secret, and the release carries its public half for users to trust. Without the secret, a throwaway key signs each build. Results land in `appimage/out/` and `apk/out/`, both gitignored.
+
 ## Publishing to Orchard
 
 Automated: pushing a tag `v*` runs [.github/workflows/release.yml](../.github/workflows/release.yml). It builds the flatpak for x86_64 and aarch64 on the freedesktop 25.08 runtime and attaches both bundles to the GitHub release. Then each architecture pushes its app tree to `ghcr.io/letdown2491/backchat-flatpak` as an OCI image with `orchard-publish --upload-only` (built from Orchard's pinned v0.5.5), and a final job signs one release covering both, plus the listing, and sends them to the relays in the publish manifest. The listing's name, summary, screenshots and release notes come from `io.github.Letdown2491.backchat.publish.toml` and `description.md`: rewrite `notes` there for every release.

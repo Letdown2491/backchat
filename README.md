@@ -17,14 +17,19 @@ It is a reimplementation in Rust and GPUI, not a code fork. [PORTING.md](PORTING
 
 ## Install
 
-Backchat is published as a Flatpak through [Orchard](https://github.com/Letdown2491/orchard), for x86_64 and aarch64. Each [release](https://github.com/Letdown2491/backchat/releases) also carries the Flatpak bundles, which you can install directly:
+Backchat is published as a Flatpak through [Orchard](https://github.com/Letdown2491/orchard), for x86_64 and aarch64, and updates itself from there. Each [release](https://github.com/Letdown2491/backchat/releases) also carries packages to download, for x86_64:
 
-```sh
-flatpak install --user backchat-0.3.0-x86_64.flatpak
-flatpak run io.github.Letdown2491.backchat
-```
+| Format | For | Install |
+|---|---|---|
+| Flatpak | any distro | `flatpak install --user backchat-<version>-linux-x86_64.flatpak` |
+| deb | Debian 13, Ubuntu 24.04 and newer | `sudo apt install ./backchat_<version>-1_amd64.deb` |
+| rpm | Fedora 40 and newer | `sudo dnf install ./backchat-<version>-1.x86_64.rpm` |
+| AppImage | most distros with glibc 2.39 or newer | `chmod +x backchat-<version>-linux-x86_64.AppImage`, then run it |
+| apk | Alpine | `sudo cp backchat@letdown2491.rsa.pub /etc/apk/keys/` once, then `sudo apk add ./backchat-<version>-r0-x86_64.apk` |
 
-The mesh needs BlueZ and a Bluetooth adapter that can advertise; channels need an internet connection.
+The downloaded packages do not update themselves: install the next release the same way.
+
+The mesh needs BlueZ and a Bluetooth adapter that can advertise; channels need an internet connection. The deb and rpm recommend BlueZ, and the apk installs it.
 
 ## Using it
 

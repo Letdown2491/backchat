@@ -45,6 +45,11 @@
   </content_rating>
 
   <releases>
+    <release version="0.3.1" date="2026-12-08">
+      <description>
+        <p>Backchat now comes as a deb, rpm, AppImage and Alpine apk beside the Flatpak, and the chat log scrolls properly again: long messages no longer draw over each other.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-07">
       <description>
         <p>Catches up with bitchat 2.2 and makes channels much easier to find.</p>

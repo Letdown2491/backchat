@@ -1,0 +1,62 @@
+# Alpine (musl) package. Built only through self/packaging/build-apk.sh,
+# which tars the checked-out tree into backchat-<ver>.tar.gz beside this
+# file and sets pkgver; abuild refuses root and needs rustup's toolchain.
+#
+# Install a release with its public key trusted:
+#   cp backchat@letdown2491.rsa.pub /etc/apk/keys/ && apk add ./backchat-<ver>-r0-x86_64.apk
+# (the key must keep that file name: apk looks keys up by name)
+# or sideload with apk add --allow-untrusted.
+
+pkgname=backchat
+pkgver=0.3.1
+pkgrel=0
+pkgdesc="Bluetooth mesh chat for Linux, compatible with bitchat"
+url="https://github.com/Letdown2491/backchat"
+arch="x86_64"
+license="Unlicense"
+# apk scans the binary's DT_NEEDED for the linked libraries (libdbus, xcb,
+# xkbcommon). Vulkan and Wayland are dlopen'd, so they are named here, and
+# BlueZ is named because Alpine has no weak dependencies.
+depends="vulkan-loader wayland-libs-client bluez"
+makedepends="pkgconfig fontconfig-dev freetype-dev libxkbcommon-dev
+	wayland-dev vulkan-headers vulkan-loader-dev libxcb-dev dbus-dev
+	clang bash python3"
+# cargo vendor in prepare() fetches the crates.
+options="net"
+source="$pkgname-$pkgver.tar.gz"
+builddir="$srcdir/$pkgname-$pkgver"
+
+# rustup's stable, installed for the builder user by build-apk.sh.
+export PATH="$HOME/.cargo/bin:$PATH"
+# The musl target defaults to crt-static, which needs static archives of
+# every C library; Alpine ships them shared. Link dynamically instead.
+export RUSTFLAGS="-C target-feature=-crt-static"
+
+prepare() {
+	default_prepare
+	# The release build reads vendor/ (.cargo/config.toml); vendor.sh also
+	# applies our gpui patches.
+	./scripts/vendor.sh
+}
+
+build() {
+	cargo build --release --locked -p backchat
+}
+
+check() {
+	# The wire-format suite: no display, no radio, no network.
+	cargo test --release --locked -p backchat-core
+}
+
+package() {
+	install -Dm755 target/release/backchat "$pkgdir"/usr/bin/backchat
+	install -Dm644 self/packaging/io.github.Letdown2491.backchat.desktop \
+		"$pkgdir"/usr/share/applications/io.github.Letdown2491.backchat.desktop
+	install -Dm644 self/packaging/io.github.Letdown2491.backchat.metainfo.xml \
+		"$pkgdir"/usr/share/metainfo/io.github.Letdown2491.backchat.metainfo.xml
+	install -Dm644 self/packaging/io.github.Letdown2491.backchat.svg \
+		"$pkgdir"/usr/share/icons/hicolor/scalable/apps/io.github.Letdown2491.backchat.svg
+	install -Dm644 self/packaging/io.github.Letdown2491.backchat.png \
+		"$pkgdir"/usr/share/icons/hicolor/512x512/apps/io.github.Letdown2491.backchat.png
+	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
+}

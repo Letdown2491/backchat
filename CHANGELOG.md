@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-## v0.3.0 (unreleased)
+## v0.3.1 (unreleased)
+
+Backchat now comes as a deb, rpm, AppImage and Alpine apk, and release builds get back two chat log fixes they were missing.
+
+- **New ways to install.** Every release now carries a deb for Debian and Ubuntu, an rpm for Fedora, an AppImage, and an apk for Alpine, all for x86_64, beside the Flatpak. They need glibc 2.39 or newer (Debian 13, Ubuntu 24.04, Fedora 40), except the apk, which is built for musl.
+- **The chat log scrolls properly in release builds.** Our fixes to gpui's list, which keep long messages from drawing over each other and let a long log scroll to the end, were only applied to local builds. The Flatpaks built for 0.2.0 and 0.3.0 shipped without them; every release build now includes them.
+
+## v0.3.0 (2026-12-07)
 
 Catches Backchat up with bitchat 2.2.0 on the wire, fixing several long-standing interop bugs along the way.
 

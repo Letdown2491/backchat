@@ -1,6 +1,8 @@
 # Release: tag v* builds the flatpak (one leg per architecture), attaches
 # the bundles to the GitHub release, then publishes to Orchard (the Nostr
 # flatpak store, github.com/Letdown2491/orchard) with orchard-publish.
+# Beside it, x86_64 only: the deb, rpm and AppImage from one Ubuntu 24.04
+# binary (native), and the Alpine apk (apk). Ported from satori-desktop.
 #
 # One listing and one release for both architectures, mirroring Orchard's
 # own self-publish: each architecture's leg pushes its image and exports
@@ -12,6 +14,9 @@
 #   ORCHARD_NSEC            the publisher's Nostr key (never in the repo)
 #   ORCHARD_REGISTRY_*      optional ghcr credentials; GITHUB_TOKEN works for
 #                           ghcr.io/Letdown2491 via packages:write
+#   APK_SIGN_PRIVATE_KEY    the abuild signing key (PEM RSA private key); the
+#                           apk ships its public half. Unset, a throwaway
+#                           key signs and users must use --allow-untrusted
 #
 # orchard.txt at the repo root names the publisher npub: update it if the
 # signing key ever changes (Orchard reads it to show the repo link verified).
@@ -46,7 +51,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Version from the tag
         id: ver
@@ -75,7 +80,10 @@ jobs:
       - name: Vendor crate sources (flatpak builds offline)
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable vendor vendor
+          rustup default stable
+          # vendor.sh, not a bare cargo vendor: it also applies our gpui
+          # patches (patches/gpui-0.2.2), which 0.2.0 and 0.3.0 missed
+          ./scripts/vendor.sh
 
       - name: Build the flatpak
         run: |
@@ -106,11 +114,98 @@ jobs:
         # would cross into the host's /run and die on root-only
         # /run/sudo (orchard's own tree builds var/ without it)
         run: tar -C self/tree --exclude=var/run -czf app-tree.tar.gz export files metadata var
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: app-tree-${{ matrix.arch }}
           path: app-tree.tar.gz
           retention-days: 1
+
+  native:
+    # deb, rpm and AppImage from one release binary. Ubuntu 24.04's glibc
+    # (2.39) is the floor: Debian 13, Ubuntu 24.04, Fedora 40 and newer.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Version from the tag
+        id: ver
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install the libraries Backchat links
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig-dev libfreetype-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev \
+            libdbus-1-dev clang
+
+      - name: Vendor crate sources and apply the gpui patches
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          ./scripts/vendor.sh
+
+      - name: Build the release binary
+        run: cargo build --release --locked -p backchat
+
+      - name: Build the deb
+        run: |
+          cargo install cargo-deb --locked --version 3.8.0
+          cargo deb -p backchat --no-build
+          dpkg-deb --info target/debian/*.deb | head -20
+
+      - name: Build the rpm
+        run: |
+          cargo install cargo-generate-rpm --locked --version 0.21.1
+          # -p takes the package directory, not the crate name
+          cargo generate-rpm -p crates/backchat
+          rpm -qip target/generate-rpm/*.rpm
+
+      - name: Attach the deb and rpm to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+            --generate-notes --verify-tag 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" \
+            target/debian/*.deb target/generate-rpm/*.rpm --clobber
+
+      # After the attach above, so an AppImage failure cannot hold back the
+      # deb and rpm. Same binary; the image matches this job's runner.
+      - name: Build the AppImage
+        run: |
+          podman run --rm -v "$PWD:/srv:Z" -w /srv \
+            docker.io/library/ubuntu:24.04 \
+            bash self/packaging/build-appimage.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Attach the AppImage to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" self/packaging/appimage/out/*.AppImage --clobber
+
+  apk:
+    # The musl build, through podman rather than a container: job, because
+    # the runner injects a glibc node binary that cannot run under musl.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the apk (Alpine 3.22, musl)
+        env:
+          APK_SIGN_PRIVATE_KEY: ${{ secrets.APK_SIGN_PRIVATE_KEY }}
+        run: |
+          podman run --rm -v "$PWD:/srv:Z" -w /srv -e APK_SIGN_PRIVATE_KEY \
+            docker.io/library/alpine:3.22 \
+            sh self/packaging/build-apk.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Attach the apk and its public key to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+            --generate-notes --verify-tag 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" \
+            self/packaging/apk/out/*.apk self/packaging/apk/out/*.pub --clobber
 
   orchard-upload:
     needs: flatpak
@@ -126,14 +221,14 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Version from the tag
         id: ver
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Download the staged tree
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           name: app-tree-${{ matrix.arch }}
 
@@ -173,14 +268,14 @@ jobs:
             --upload-only --arch "${{ matrix.arch }}" \
             --registry "$REGISTRY" --out "$GITHUB_WORKSPACE/dist"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: asset-${{ matrix.arch }}
           path: dist/*.asset.json
           if-no-files-found: error
           retention-days: 1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: matrix.arch == 'linux-x86_64'
         with:
           name: publisher
@@ -192,19 +287,19 @@ jobs:
     needs: orchard-upload
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Version from the tag
         id: ver
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           pattern: asset-*
           path: dist
           merge-multiple: true
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           name: publisher
           path: publisher

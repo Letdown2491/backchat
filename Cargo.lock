@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "backchat"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ashpd 0.12.3",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "backchat-ble"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "backchat-core",
  "bluer",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "backchat-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "backchat-nostr"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "backchat-core",
  "base64",
