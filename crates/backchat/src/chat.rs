@@ -30,7 +30,7 @@ const DIM: u32 = 0x77828f;
 const MESH: u32 = 0x63d69c; // mesh space / BLE
 const RELAY: u32 = 0x6ea8fe; // channel / relays
 const PRIVATE: u32 = 0xb8a1f5; // DMs
-const OVER_LIMIT: u32 = 0xf87171; // a DM past the mesh byte limit
+const OVER_LIMIT: u32 = 0xf87171; // a message past its space's limit
 
 /// Commands the slash menu completes while typing.
 const COMMANDS: [&str; 10] = [
@@ -49,7 +49,20 @@ enum Space {
     Person([u8; 8], String),
 }
 
+/// Longest public message (mesh or geohash channel), in bytes: about a
+/// screenful, and nine BLE fragments at most.
+const MAX_PUBLIC_BYTES: usize = 4096;
+
 impl Space {
+    /// The longest message this space can send, in bytes. A mesh DM's
+    /// content field has a one-byte length (Android and iOS cap it too).
+    fn message_limit(&self) -> usize {
+        match self {
+            Space::Person(..) => MAX_DM_BYTES,
+            Space::Mesh | Space::Channel => MAX_PUBLIC_BYTES,
+        }
+    }
+
     fn hue(&self) -> u32 {
         match self {
             Space::Mesh => MESH,
@@ -309,17 +322,17 @@ impl ChatView {
     /// message routed to the current space.
     fn handle_input(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).content.to_string();
+        // Over the space's limit the counter is red and Send is disabled:
+        // Enter does nothing until the text is shortened.
+        if !text.starts_with('/') && text.len() > self.space.message_limit() {
+            return;
+        }
         // A DM is sent before the composer clears: one refused for length
         // keeps its text so it can be shortened, not retyped.
         if !text.starts_with('/')
             && let Space::Person(peer, _) = &self.space
         {
             let peer = *peer;
-            // Over the limit the counter is red and Send is disabled:
-            // Enter does nothing until the text is shortened.
-            if text.len() > MAX_DM_BYTES {
-                return;
-            }
             if self.store.update(cx, |store, _| store.send_dm_to(peer, &text)) {
                 self.input.update(cx, |input, _| input.reset());
             }
@@ -658,9 +671,8 @@ impl Render for ChatView {
         };
         self.input.update(cx, |input, _| input.set_placeholder(placeholder));
         let input_text = self.input.read(cx).content.to_string();
-        let is_dm = matches!(self.space, Space::Person(..));
-        let dm_over_limit =
-            is_dm && !input_text.starts_with('/') && input_text.len() > MAX_DM_BYTES;
+        let message_limit = self.space.message_limit();
+        let over_limit = !input_text.starts_with('/') && input_text.len() > message_limit;
 
         // Header: space identity + one status line of meta.
         let (title, meta, _meta_hue) = match &space {
@@ -1007,29 +1019,28 @@ impl Render for ChatView {
                                     .bg(rgb(BG))
                                     .border_1()
                                     .border_color(rgb(0x1d232c))
-                                    .child(self.input.clone()),
+                                    .flex()
+                                    .flex_row()
+                                    .items_end()
+                                    .gap_2()
+                                    .child(self.input.clone())
+                                    // Length against this space's limit
+                                    // (bytes: one per plain character, up
+                                    // to four for an emoji); red past it.
+                                    .when(
+                                        !input_text.is_empty() && !input_text.starts_with('/'),
+                                        |field| {
+                                            field.child(
+                                                div()
+                                                    .flex_none()
+                                                    .mb(px(5.))
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(if over_limit { OVER_LIMIT } else { DIM }))
+                                                    .child(format!("{}/{message_limit}", input_text.len())),
+                                            )
+                                        },
+                                    ),
                             )
-                            // Length counter. A mesh DM carries at most
-                            // MAX_DM_BYTES (bytes: plain text counts one per
-                            // character, an emoji up to four), so in a DM it
-                            // shows the limit and turns red past it.
-                            .when(!input_text.is_empty() && !input_text.starts_with('/'), |row| {
-                                let (label, color) = if is_dm {
-                                    (
-                                        format!("{}/{MAX_DM_BYTES}", input_text.len()),
-                                        if dm_over_limit { OVER_LIMIT } else { DIM },
-                                    )
-                                } else {
-                                    (input_text.len().to_string(), DIM)
-                                };
-                                row.child(
-                                    div()
-                                        .mb(px(12.))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(color))
-                                        .child(label),
-                                )
-                            })
                             .child(
                                 div()
                                     .id("send")
@@ -1041,8 +1052,8 @@ impl Render for ChatView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(BG))
-                                    .when(dm_over_limit, |button| button.opacity(0.35))
-                                    .when(!dm_over_limit, |button| {
+                                    .when(over_limit, |button| button.opacity(0.35))
+                                    .when(!over_limit, |button| {
                                         button
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.85))

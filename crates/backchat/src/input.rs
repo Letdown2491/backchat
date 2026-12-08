@@ -59,9 +59,11 @@ actions!(
     ]
 );
 
-/// Composer bound in bytes: far above any real message, far below the
-/// wire's 128 KiB payload ceiling.
-const MAX_INPUT_BYTES: usize = 4096;
+/// Hard stop on the composer's size, so a huge paste can't hang the text
+/// layout. Sendable messages are shorter: the chat view enforces each
+/// space's limit (and shows it), so text past that limit can still be
+/// pasted and then trimmed.
+const MAX_INPUT_BYTES: usize = 16 * 1024;
 
 /// The field grows with its text up to this many lines, then scrolls.
 pub const MAX_VISIBLE_LINES: usize = 6;
