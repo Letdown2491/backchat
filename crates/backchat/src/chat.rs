@@ -929,16 +929,15 @@ impl Render for ChatView {
                                         let gh = gh.clone();
                                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                                             this.space = Space::Channel;
-                                            if current {
-                                                // Re-clicking the channel you're
-                                                // in opens discovery.
-                                                this.store
-                                                    .update(cx, |store, _| store.begin_browse());
-                                                this.browsing = true;
-                                            } else {
-                                                this.store.update(cx, |store, _| store.join(&gh));
-                                                this.browsing = false;
-                                            }
+                                            // Always open the channel's chat;
+                                            // "+ join a channel" opens the browser.
+                                            this.store.update(cx, |store, _| {
+                                                store.end_browse();
+                                                if !current {
+                                                    store.join(&gh);
+                                                }
+                                            });
+                                            this.browsing = false;
                                             cx.notify();
                                         })
                                     },
