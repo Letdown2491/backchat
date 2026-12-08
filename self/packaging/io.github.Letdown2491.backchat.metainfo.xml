@@ -3,23 +3,30 @@
   <id>io.github.Letdown2491.backchat</id>
   <name>Backchat</name>
   <summary>Bluetooth mesh chat with IRC vibes</summary>
-  <developer_name>Letdown2491</developer_name>
+  <developer id="io.github.letdown2491">
+    <name>Letdown2491</name>
+  </developer>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>Unlicense-1.0</project_license>
+  <project_license>Unlicense</project_license>
 
   <description>
-    <p>
-      Backchat is a Linux client for the bitchat protocol: serverless chat
-      over a Bluetooth LE mesh. Messages hop peer to peer with a short time
-      to live, so the room works with no internet at all; geohash channels
-      and private messages ride Nostr relays when there is one.
-    </p>
-    <p>
-      Wire compatible with the upstream bitchat iOS and Android clients:
-      join the same room as nearby phones without an account, a server,
-      or a phone number.
-    </p>
+    <p>Backchat is a Linux client for bitchat: Bluetooth mesh chat that works with no internet, no account and no server. It talks to the bitchat iOS and Android apps directly, so you can chat with the phones around you, and messages hop from device to device to reach further.</p>
+    <p>Send end-to-end encrypted private messages to anyone on the mesh and compare fingerprints to verify them. Join location channels anywhere in the world over Nostr: browse the busiest channels right now, find one by typing a place name, and save the ones you like.</p>
   </description>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>A location channel</caption>
+      <image>https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/channel.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A private chat with a phone running bitchat</caption>
+      <image>https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/private-chat.png</image>
+    </screenshot>
+  </screenshots>
+
+  <url type="homepage">https://github.com/Letdown2491/backchat</url>
+  <url type="bugtracker">https://github.com/Letdown2491/backchat/issues</url>
 
   <launchable type="desktop-id">io.github.Letdown2491.backchat.desktop</launchable>
 
@@ -40,7 +47,14 @@
   <releases>
     <release version="0.3.0" date="2026-12-07">
       <description>
-        <p>Catches up with bitchat 2.2 on the wire. Long messages now work with phones: compressed packets use the same raw DEFLATE format as iOS and Android, and signed packets keep their exact bytes when verified and relayed. Duplicate packets are no longer re-flooded across the mesh, private message lengths are hidden by padding, and signatures from every current bitchat version verify.</p>
+        <p>Catches up with bitchat 2.2 and makes channels much easier to find.</p>
+        <ul>
+          <li>Long messages work with phones, and signatures from every current bitchat version verify.</li>
+          <li>Find channels by typing a place name, save your favourites, and see how many people are in each.</li>
+          <li>A message box that wraps long text and shows how much room is left.</li>
+          <li>A tidier interface, with local times, grouped messages and clearer lists.</li>
+          <li>Fewer Bluetooth connection pop-ups, and the mesh no longer echoes or re-floods packets.</li>
+        </ul>
       </description>
     </release>
     <release version="0.2.0" date="2026-10-22">

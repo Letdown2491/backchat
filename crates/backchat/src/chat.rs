@@ -1573,11 +1573,22 @@ impl ChatView {
             return None;
         }
         let (glyph, message, hint): (&str, String, String) = match space {
-            Space::Mesh => (
-                "\u{25c7}",
-                "no one in range yet".into(),
-                "people show up here when their phone is nearby with the app open".into(),
-            ),
+            Space::Mesh => {
+                let nearby = self.store.read(cx).mesh_peer_count(crate::store::now_secs());
+                if nearby == 0 {
+                    (
+                        "\u{25c7}",
+                        "no one in range yet".into(),
+                        "people show up here when their phone is nearby with bitchat open".into(),
+                    )
+                } else {
+                    (
+                        "\u{25c7}",
+                        format!("{nearby} nearby \u{b7} no messages yet"),
+                        "anything you send here reaches everyone in Bluetooth range".into(),
+                    )
+                }
+            }
             Space::Channel => match &self.store.read(cx).geohash {
                 Some(g) => (
                     "#",

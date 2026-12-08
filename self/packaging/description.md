@@ -1,7 +1,3 @@
-Backchat is a Linux client for the bitchat protocol: serverless chat over a
-Bluetooth LE mesh. Messages hop peer to peer with a short time to live, so the
-room works with no internet at all; geohash channels and private messages ride
-Nostr relays when there is one.
+Backchat is a Linux client for bitchat: Bluetooth mesh chat that works with no internet, no account and no server. It talks to the bitchat iOS and Android apps directly, so you can chat with the phones around you, and messages hop from device to device to reach further.
 
-Wire compatible with the upstream bitchat iOS and Android clients: join the
-same room as nearby phones without an account, a server, or a phone number.
+Send end-to-end encrypted private messages to anyone on the mesh and compare fingerprints to verify them. Join location channels anywhere in the world over Nostr: browse the busiest channels right now, find one by typing a place name, and save the ones you like.

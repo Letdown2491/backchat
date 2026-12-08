@@ -17,10 +17,11 @@ icon = "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packagi
 # supported from Orchard v0.2.1 (prepared in the orchard repo, not yet
 # pushed); the pinned publisher silently drops the field until then.
 # screenshots = [
-#     "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/backchat.png",
+#     "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/channel.png",
+#     "https://raw.githubusercontent.com/Letdown2491/backchat/main/self/packaging/screenshots/private-chat.png",
 # ]
 categories = ["Network", "InstantMessaging"]
-license = "Unlicense-1.0"
+license = "Unlicense"
 repository = "https://github.com/Letdown2491/backchat"
 homepage = "https://github.com/Letdown2491/backchat"
 
